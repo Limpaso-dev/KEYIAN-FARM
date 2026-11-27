@@ -22,8 +22,10 @@ const Field = ({ label, children }) => (
  * Choose a reporting period: a day (for urgent reports), a week, two weeks,
  * a month, a quarter, a half year, a year, or a custom range.
  * value: { period, date } or { period: "custom", from, to }.
+ * kinds: the kinds of period on offer, when not all (an e-slip is for a month); with one, no choice is shown.
  */
-export const PeriodPicker = ({ value, onChange }) => {
+export const PeriodPicker = ({ value, onChange, kinds }) => {
+  const options = kinds ? PERIOD_OPTIONS.filter((option) => kinds.includes(option.value)) : PERIOD_OPTIONS;
   const { period } = value;
   const anchor = value.date || value.from || today();
   const year = Number(anchor.slice(0, 4));
@@ -44,7 +46,7 @@ export const PeriodPicker = ({ value, onChange }) => {
 
   return (
     <div className="space-y-3">
-      <Segmented label="Report period" options={PERIOD_OPTIONS} value={period} onChange={(p) => onChange(switchPeriod(value, p))} />
+      {options.length > 1 && <Segmented label="Report period" options={options} value={period} onChange={(p) => onChange(switchPeriod(value, p))} />}
       <div className="flex flex-wrap items-end gap-2">
         {period !== "custom" && <Button variant="secondary" icon={ChevronLeft} aria-label="Previous period" title="Previous period" onClick={() => onChange(shiftPeriod(value, -1))} />}
         {period === "day" && <Field label="Date"><Input type="date" value={value.date} onChange={setDate("date")} /></Field>}

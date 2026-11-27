@@ -154,6 +154,26 @@ export const resolvePeriod = (query = {}) => {
   return build(period, ...bounds(period, anchor));
 };
 
+
+/** The payroll months ("YYYY-MM") a period touches, from its first day to its last. */
+export const monthsIn = (range) => {
+  const months = [];
+  const last = isoDay(range.lastDay).slice(0, 7);
+  let year = range.from.getUTCFullYear();
+  let month = range.from.getUTCMonth();
+  for (;;) {
+    const key = `${year}-${two(month + 1)}`;
+    months.push(key);
+    if (key >= last) break;
+    month += 1;
+    if (month === 12) {
+      month = 0;
+      year += 1;
+    }
+  }
+  return months;
+};
+
 /**
  * The rows of a breakdown table: one per day, or one per month for long
  * periods (months clipped to the period at either end). A period that is

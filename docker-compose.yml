@@ -43,6 +43,7 @@ services:
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       MAIL_FROM: ${MAIL_FROM:-}
+      EMPLOYER_KRA_PIN: ${EMPLOYER_KRA_PIN:-}
     depends_on:
       postgres:
         condition: service_healthy

@@ -1,10 +1,11 @@
 import express from "express";
 import prisma from "../../config/prisma.js";
 import { canReadReport } from "../../config/access.js";
-import { optionValues } from "../../config/catalog.js";
+import { optionValues, REPORT_PARTS } from "../../config/catalog.js";
 import { badRequest, forbidden, ok } from "../../lib/http.js";
 import { periodInfo, resolvePeriod } from "../../lib/periods.js";
 import { BUILDERS, fullReport } from "./builders.js";
+import { DOCUMENTS } from "./hrDocuments.js";
 import { MOTTO, ORGANISATION, toCsv, toPdf } from "./render.js";
 
 const router = express.Router();
@@ -20,6 +21,8 @@ const router = express.Router();
  * part:   one of a department's own reports, where it has several
  *         (config/catalog.js REPORT_PARTS, e.g. Stores: out | received | stock);
  *         left out, they print together with the rest of the report.
+ *         A part of documents (HR's e-slips and P9 forms) prints one per
+ *         staff member, or only employeeId's.
  * /api/reports/daily is the same report (it defaults to a single day).
  */
 const departmentReport = async (req, res) => {
@@ -35,9 +38,18 @@ const departmentReport = async (req, res) => {
   if (departments.some((d) => !canReadReport(req.user, d))) throw forbidden("You can only view your own department's report");
   const part = requested === "all" ? "" : String(req.query.part || "");
 
+  const employeeId = req.query.employeeId ? String(req.query.employeeId) : null;
+
   const reports = [];
   let chosen = null;
   for (const department of departments) {
+    const documents = part && REPORT_PARTS[department]?.find((p) => p.key === part && p.documents);
+    if (documents) {
+      chosen = documents;
+      const printed = await DOCUMENTS[documents.key](prisma, range, { employeeId });
+      reports.push(...printed.map((document) => ({ department, part: documents.key, ...document })));
+      continue;
+    }
     const report = await BUILDERS[department](prisma, range);
     chosen = part ? report.parts?.find((p) => p.key === part) : null;
     if (part && !chosen) throw badRequest("Choose one of this department's reports");
@@ -56,7 +68,9 @@ const departmentReport = async (req, res) => {
   const generatedAt = new Date().toISOString();
   const meta = { organisation: ORGANISATION, motto: MOTTO, generatedBy: req.user.name, generatedAt };
   // "Herd report" gives keiyian-livestock-herd-report-..., not "herd-report-report".
-  const fileBase = `keiyian-${requested}-${chosen ? `${chosen.title.toLowerCase().replace(/\s+report$/, "").replace(/\s+/g, "-")}-` : ""}report-${range.slug}`;
+  const fileBase = chosen?.documents
+    ? `keiyian-${requested}-${chosen.title.toLowerCase().replace(/\s+/g, "-")}${employeeId && reports[0]?.staffNumber ? `-${reports[0].staffNumber}` : ""}-${range.slug}`
+    : `keiyian-${requested}-${chosen ? `${chosen.title.toLowerCase().replace(/\s+report$/, "").replace(/\s+/g, "-")}-` : ""}report-${range.slug}`;
   if (format === "csv") {
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="${fileBase}.csv"`);

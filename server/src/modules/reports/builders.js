@@ -1,5 +1,5 @@
 import { DAIRY_SESSIONS, DISEASE_RECORD_TYPES, optionLabel, optionValues, RAW_MILK, REPORT_PARTS } from "../../config/catalog.js";
-import { addDays, bucketsOf, dayText, nairobiToday } from "../../lib/periods.js";
+import { addDays, bucketsOf, dayText, MONTHS as MONTH_NAMES, monthsIn, nairobiToday } from "../../lib/periods.js";
 import { productOrder } from "../../lib/stock.js";
 import { round2 } from "../../lib/validate.js";
 import { ageText as cropAge, cycleName, standingSince } from "../crops/cropCycle.js";
@@ -54,45 +54,156 @@ const breakdown = (range, title, columns, sources, values, totalKeys) => {
 };
 
 // ---------------------------------------------------------------------
+// HR: the staff, the payroll, contracts, salary reviews, discipline,
+// terminations and members, each a report of its own or all together. The
+// staff documents (e-slips and P9 forms) are in ./hrDocuments.js.
+// ---------------------------------------------------------------------
+const WARNINGS = ["verbal_warning", "warning_letter", "final_warning"];
+const CONTRACT_NOTICE_DAYS = 60;
+
 const hr = async (db, range) => {
   const span = within(range);
-  const [hires, contracts, reviews, cases, terminations, members, headcount, expiring] = await Promise.all([
+  const months = monthsIn(range);
+  const asAt = range.asAt;
+  const [staff, hires, starting, active, reviews, cases, terminations, members, joined, payroll, endingSoon] = await Promise.all([
+    db.employee.findMany({ where: { status: "active" }, orderBy: { staffNumber: "asc" } }),
     db.employee.findMany({ where: { dateHired: span }, orderBy: { dateHired: "asc" } }),
     db.contract.findMany({ where: { startDate: span }, include: { employee: true }, orderBy: { startDate: "asc" } }),
+    db.contract.findMany({ where: { status: "active" }, include: { employee: true }, orderBy: [{ employee: { staffNumber: "asc" } }] }),
     db.salaryReview.findMany({ where: { effectiveDate: span }, include: { employee: true }, orderBy: { effectiveDate: "asc" } }),
     db.disciplinaryCase.findMany({ where: { incidentDate: span }, include: { employee: true }, orderBy: { incidentDate: "asc" } }),
     db.termination.findMany({ where: { terminationDate: span }, include: { employee: true }, orderBy: { terminationDate: "asc" } }),
-    db.member.findMany({ where: { OR: [{ joinDate: span }, { successionDate: span }] }, include: { predecessor: true } }),
-    db.employee.groupBy({ by: ["department"], where: { status: "active" }, _count: true }),
-    db.contract.count({ where: { status: "active", endDate: { gte: range.asAt, lt: new Date(range.asAt.getTime() + 30 * DAY_MS) } } }),
+    db.member.findMany({ where: { status: "active" }, orderBy: { memberNumber: "asc" } }),
+    db.member.findMany({ where: { OR: [{ joinDate: span }, { successionDate: span }] }, include: { predecessor: true }, orderBy: { memberNumber: "asc" } }),
+    db.payroll.findMany({ where: { period: { in: months } }, include: { employee: true, deductionItems: { orderBy: { position: "asc" } } }, orderBy: [{ period: "asc" }, { employee: { staffNumber: "asc" } }] }),
+    db.contract.count({ where: { status: "active", endDate: { gte: asAt, lt: new Date(asAt.getTime() + 30 * DAY_MS) } } }),
   ]);
-  const activeStaff = headcount.reduce((total, row) => total + row._count, 0);
+  const department = (value) => optionLabel("departments", value);
+  const several = months.length > 1;
+  const monthText = (period) => `${MONTH_NAMES[Number(period.slice(5)) - 1]} ${period.slice(0, 4)}`;
+
+  // ---- Staff: who is on the staff, by department, and who joined in the period.
+  const byDepartment = optionValues("departments")
+    .map((value) => {
+      const list = staff.filter((e) => e.department === value);
+      return { department: department(value), staff: list.length, salaries: sum(list, "basicSalary") };
+    })
+    .filter((row) => row.staff > 0);
+
+  // ---- Payroll: each line, what goes to KRA, NSSF and SHA, and the cost by department.
+  const statutory = payroll.filter((line) => line.statutory);
+  const remit = [
+    { deduction: "PAYE", staff: sum(payroll, "paye"), employer: "" },
+    { deduction: "NSSF", staff: sum(payroll, "nssf"), employer: sum(statutory, "nssf") },
+    { deduction: "SHIF", staff: sum(payroll, "shif"), employer: "" },
+    { deduction: "Housing levy", staff: sum(payroll, "housingLevy"), employer: sum(statutory, "housingLevy") },
+  ].map((row) => ({ ...row, total: round2(row.staff + Number(row.employer || 0)) }));
+  const costByDepartment = optionValues("departments")
+    .map((value) => {
+      const list = payroll.filter((line) => line.employee.department === value);
+      return { department: department(value), staff: list.length, gross: sum(list, "grossPay"), deductions: sum(list, "deductions"), net: sum(list, "netPay") };
+    })
+    .filter((row) => row.staff > 0);
+  const otherItems = payroll.flatMap((line) => line.deductionItems.map((item) => ({ month: monthText(line.period), staff: `${line.employee.staffNumber} ${name(line.employee)}`, deduction: item.name, amount: Number(item.amount) })));
+
+  // ---- Contracts ending soon; discipline by staff member.
+  const noticeEnd = new Date(asAt.getTime() + CONTRACT_NOTICE_DAYS * DAY_MS);
+  const ending = active.filter((c) => c.endDate && c.endDate >= asAt && c.endDate < noticeEnd).sort((a, b) => a.endDate - b.endDate);
+  const caseRows = [...new Set(cases.map((c) => c.employeeId))].map((id) => {
+    const own = cases.filter((c) => c.employeeId === id);
+    const count = (test) => own.filter(test).length;
+    return {
+      staff: `${own[0].employee.staffNumber} ${name(own[0].employee)}`,
+      cases: own.length,
+      letters: count((c) => c.letterServed),
+      warnings: count((c) => WARNINGS.includes(c.actionTaken)),
+      suspensions: count((c) => c.actionTaken === "suspension"),
+      dismissals: count((c) => c.actionTaken === "dismissal"),
+      open: count((c) => c.status === "open"),
+    };
+  }).sort((a, b) => b.cases - a.cases || a.staff.localeCompare(b.staff));
+
   return {
     title: "HR",
+    parts: REPORT_PARTS.hr,
     summary: [
-      { label: "Active staff", value: activeStaff },
-      { label: "New hires", value: hires.length },
-      { label: "Disciplinary cases", value: cases.length },
-      { label: "Terminations", value: terminations.length },
-      { label: "Members registered / succeeded", value: members.length },
-      { label: "Contracts ending in 30 days", value: expiring },
+      inPart("staff", { label: "Active staff", value: staff.length }),
+      inPart("staff", { label: "New hires", value: hires.length }),
+      inPart("staff", { label: "Basic salaries a month", value: sum(staff, "basicSalary"), type: "money", partOnly: true }),
+      inPart("payroll", { label: "Staff on the payroll", value: payroll.length, partOnly: true }),
+      inPart("payroll", { label: "Gross pay", value: sum(payroll, "grossPay"), type: "money", partOnly: true }),
+      inPart("payroll", { label: "PAYE", value: sum(payroll, "paye"), type: "money", partOnly: true }),
+      inPart("payroll", { label: "NSSF (staff)", value: sum(payroll, "nssf"), type: "money", partOnly: true }),
+      inPart("payroll", { label: "SHIF", value: sum(payroll, "shif"), type: "money", partOnly: true }),
+      inPart("payroll", { label: "Housing levy (staff)", value: sum(payroll, "housingLevy"), type: "money", partOnly: true }),
+      inPart("payroll", { label: "Other deductions", value: sum(payroll, "otherDeductions"), type: "money", partOnly: true }),
+      inPart("payroll", { label: "Payroll net pay", value: sum(payroll, "netPay"), type: "money" }),
+      inPart("payroll", { label: "Net pay still with Finance", value: sum(payroll.filter((line) => line.status !== "paid"), "netPay"), type: "money", partOnly: true }),
+      inPart("contracts", { label: "Active contracts", value: active.length, partOnly: true }),
+      inPart("contracts", { label: "Contracts starting", value: starting.length, partOnly: true }),
+      inPart("contracts", { label: "Contracts ending in 30 days", value: endingSoon }),
+      inPart("reviews", { label: "Salary reviews and promotions", value: reviews.length }),
+      inPart("disciplinary", { label: "Disciplinary cases", value: cases.length }),
+      inPart("disciplinary", { label: "Letters served", value: cases.filter((c) => c.letterServed).length, partOnly: true }),
+      inPart("disciplinary", { label: "Cases still open", value: cases.filter((c) => c.status === "open").length, partOnly: true }),
+      inPart("terminations", { label: "Terminations", value: terminations.length }),
+      inPart("terminations", { label: "Final dues", value: sum(terminations, "finalDues"), type: "money", partOnly: true }),
+      inPart("members", { label: "Active members", value: members.length }),
+      inPart("members", { label: "Shares held", value: members.reduce((total, m) => total + m.shares, 0), partOnly: true }),
+      inPart("members", { label: "Members registered / succeeded", value: joined.length }),
     ],
     sections: [
-      section("Headcount by department", [col("department", "Department"), col("staff", "Active staff", "number")],
-        headcount.map((row) => ({ department: optionLabel("departments", row.department), staff: row._count })), ["staff"]),
-      section("New staff", [col("date", "Hired", "date"), col("staffNumber", "Staff no."), col("name", "Name"), col("department", "Department"), col("jobTitle", "Job title"), col("basicSalary", "Salary", "money")],
-        hires.map((e) => ({ date: e.dateHired, staffNumber: e.staffNumber, name: name(e), department: optionLabel("departments", e.department), jobTitle: e.jobTitle, basicSalary: Number(e.basicSalary) }))),
-      section("Contracts starting", [col("date", "Starts", "date"), col("contractNumber", "Contract"), col("employee", "Staff"), col("type", "Type"), col("endDate", "Ends", "date"), col("salary", "Salary", "money")],
-        contracts.map((c) => ({ date: c.startDate, contractNumber: c.contractNumber, employee: name(c.employee), type: optionLabel("contractTypes", c.contractType), endDate: c.endDate, salary: Number(c.salary) }))),
-      section("Salary reviews and promotions", [col("date", "Effective", "date"), col("employee", "Staff"), col("type", "Type"), col("from", "Previous", "money"), col("to", "New", "money"), col("title", "New title")],
-        reviews.map((r) => ({ date: r.effectiveDate, employee: name(r.employee), type: optionLabel("salaryReviewTypes", r.reviewType), from: Number(r.previousSalary), to: Number(r.newSalary), title: r.newJobTitle }))),
-      section("Disciplinary cases", [col("date", "Date", "date"), col("caseNumber", "Case"), col("employee", "Staff"), col("offence", "Offence"), col("action", "Action"), col("letter", "Letter served")],
-        cases.map((c) => ({ date: c.incidentDate, caseNumber: c.caseNumber, employee: name(c.employee), offence: c.offence, action: optionLabel("disciplinaryActions", c.actionTaken), letter: c.letterServed ? "Yes" : "No" }))),
-      section("Terminations", [col("date", "Date", "date"), col("employee", "Staff"), col("type", "Type"), col("reason", "Reason"), col("finalDues", "Final dues", "money")],
-        terminations.map((t) => ({ date: t.terminationDate, employee: name(t.employee), type: optionLabel("terminationTypes", t.terminationType), reason: t.reason, finalDues: Number(t.finalDues) })), ["finalDues"]),
-      section("Members registered / succeeded", [col("memberNumber", "Member no."), col("name", "Name"), col("successorOf", "Successor of"), col("relationship", "Relationship")],
-        members.map((m) => ({ memberNumber: m.memberNumber, name: name(m), successorOf: m.predecessor ? `${m.predecessor.memberNumber} ${name(m.predecessor)}` : "Pioneer", relationship: m.relationship || "" }))),
-    ],
+      inPart("staff", section("Staff by department", [col("department", "Department"), col("staff", "Active staff", "number"), col("salaries", "Basic salaries", "money")], byDepartment, ["staff", "salaries"])),
+      inPart("staff", section("Active staff", [col("staffNumber", "Staff no."), col("name", "Name"), col("department", "Department"), col("jobTitle", "Job title"), col("jobGroup", "Job group"), col("type", "Type"), col("hired", "Hired", "date"), col("phone", "Phone"), col("salary", "Basic salary", "money")],
+        staff.map((e) => ({ staffNumber: e.staffNumber, name: name(e), department: department(e.department), jobTitle: e.jobTitle, jobGroup: e.jobGroup || "", type: optionLabel("employmentTypes", e.employmentType), hired: e.dateHired, phone: e.phone || "", salary: Number(e.basicSalary) })), ["salary"])),
+      inPart("staff", section("New staff", [col("date", "Hired", "date"), col("staffNumber", "Staff no."), col("name", "Name"), col("department", "Department"), col("jobTitle", "Job title"), col("basicSalary", "Salary", "money")],
+        hires.map((e) => ({ date: e.dateHired, staffNumber: e.staffNumber, name: name(e), department: department(e.department), jobTitle: e.jobTitle, basicSalary: Number(e.basicSalary) })))),
+
+      inPart("payroll", section(`Payroll${several ? "" : ` - ${months.map(monthText).join("")}`}`, [
+        ...(several ? [col("month", "Month")] : []),
+        col("staffNumber", "Staff no."), col("name", "Name"), col("department", "Department"),
+        col("basic", "Basic salary", "money"), col("paye", "PAYE", "money"), col("nssf", "NSSF", "money"), col("shif", "SHIF", "money"), col("levy", "Housing levy", "money"), col("other", "Other deductions", "money"), col("net", "Net pay", "money"), col("status", "Status"),
+      ], payroll.map((line) => ({
+        month: monthText(line.period),
+        staffNumber: line.employee.staffNumber,
+        name: name(line.employee),
+        department: department(line.employee.department),
+        basic: Number(line.basicSalary),
+        paye: Number(line.paye),
+        nssf: Number(line.nssf),
+        shif: Number(line.shif),
+        levy: Number(line.housingLevy),
+        other: Number(line.otherDeductions),
+        net: Number(line.netPay),
+        status: optionLabel("payrollStatus", line.status),
+      })), ["basic", "paye", "nssf", "shif", "levy", "other", "net"])),
+      inPart("payroll", section("Statutory deductions to remit", [col("deduction", "Deduction"), col("staff", "From staff", "money"), col("employer", "Employer's share", "money"), col("total", "To remit", "money")], payroll.length ? remit : [], ["staff", "employer", "total"])),
+      inPart("payroll", section("Payroll by department", [col("department", "Department"), col("staff", "Staff", "number"), col("gross", "Gross pay", "money"), col("deductions", "Deductions", "money"), col("net", "Net pay", "money")], costByDepartment, ["staff", "gross", "deductions", "net"])),
+      inPart("payroll", otherItems.length > 0 && section("Other deductions", [...(several ? [col("month", "Month")] : []), col("staff", "Staff"), col("deduction", "Deduction"), col("amount", "Amount", "money")], otherItems, ["amount"])),
+
+      inPart("contracts", section("Contracts starting", [col("date", "Starts", "date"), col("contractNumber", "Contract"), col("employee", "Staff"), col("type", "Type"), col("endDate", "Ends", "date"), col("salary", "Salary", "money")],
+        starting.map((c) => ({ date: c.startDate, contractNumber: c.contractNumber, employee: name(c.employee), type: optionLabel("contractTypes", c.contractType), endDate: c.endDate, salary: Number(c.salary) })))),
+      inPart("contracts", section(`Contracts ending in the next ${CONTRACT_NOTICE_DAYS} days`, [col("endDate", "Ends", "date"), col("contractNumber", "Contract"), col("employee", "Staff"), col("department", "Department"), col("type", "Type"), col("daysLeft", "Days left", "number")],
+        ending.map((c) => ({ endDate: c.endDate, contractNumber: c.contractNumber, employee: name(c.employee), department: department(c.employee.department), type: optionLabel("contractTypes", c.contractType), daysLeft: Math.round((c.endDate - asAt) / DAY_MS) })))),
+      inPart("contracts", section("Active contracts", [col("contractNumber", "Contract"), col("staffNumber", "Staff no."), col("employee", "Staff"), col("department", "Department"), col("type", "Type"), col("startDate", "Started", "date"), col("endDate", "Ends", "date"), col("salary", "Salary", "money")],
+        active.map((c) => ({ contractNumber: c.contractNumber, staffNumber: c.employee.staffNumber, employee: name(c.employee), department: department(c.employee.department), type: optionLabel("contractTypes", c.contractType), startDate: c.startDate, endDate: c.endDate, salary: Number(c.salary) })))),
+
+      inPart("reviews", section("Salary reviews and promotions", [col("date", "Effective", "date"), col("employee", "Staff"), col("type", "Type"), col("from", "Previous", "money"), col("to", "New", "money"), col("title", "New title")],
+        reviews.map((r) => ({ date: r.effectiveDate, employee: name(r.employee), type: optionLabel("salaryReviewTypes", r.reviewType), from: Number(r.previousSalary), to: Number(r.newSalary), title: r.newJobTitle })))),
+
+      inPart("disciplinary", section("Disciplinary cases", [col("date", "Date", "date"), col("caseNumber", "Case"), col("employee", "Staff"), col("department", "Department"), col("offence", "Offence"), col("action", "Action"), col("letter", "Letter served"), col("status", "Status")],
+        cases.map((c) => ({ date: c.incidentDate, caseNumber: c.caseNumber, employee: name(c.employee), department: department(c.employee.department), offence: c.offence, action: optionLabel("disciplinaryActions", c.actionTaken), letter: c.letterServed ? "Yes" : "No", status: optionLabel("caseStatus", c.status) })))),
+      inPart("disciplinary", section("Cases by staff member", [col("staff", "Staff"), col("cases", "Cases", "number"), col("letters", "Letters served", "number"), col("warnings", "Warnings", "number"), col("suspensions", "Suspensions", "number"), col("dismissals", "Dismissals", "number"), col("open", "Still open", "number")],
+        caseRows, ["cases", "letters", "warnings", "suspensions", "dismissals", "open"])),
+
+      inPart("terminations", section("Terminations", [col("date", "Date", "date"), col("staffNumber", "Staff no."), col("employee", "Staff"), col("department", "Department"), col("type", "Type"), col("reason", "Reason"), col("clearance", "Clearance"), col("finalDues", "Final dues", "money")],
+        terminations.map((t) => ({ date: t.terminationDate, staffNumber: t.employee.staffNumber, employee: name(t.employee), department: department(t.employee.department), type: optionLabel("terminationTypes", t.terminationType), reason: t.reason, clearance: optionLabel("clearanceStatus", t.clearanceStatus), finalDues: Number(t.finalDues) })), ["finalDues"])),
+
+      inPart("members", section("Members register", [col("memberNumber", "Member no."), col("name", "Name"), col("type", "Type"), col("joined", "Joined", "date"), col("nationalId", "ID no."), col("phone", "Phone"), col("shares", "Shares", "number")],
+        members.map((m) => ({ memberNumber: m.memberNumber, name: name(m), type: m.isPioneer ? "Pioneer" : "Successor", joined: m.joinDate, nationalId: m.nationalId || "", phone: m.phone || "", shares: m.shares })), ["shares"])),
+      inPart("members", section("Members registered / succeeded", [col("memberNumber", "Member no."), col("name", "Name"), col("successorOf", "Successor of"), col("relationship", "Relationship")],
+        joined.map((m) => ({ memberNumber: m.memberNumber, name: name(m), successorOf: m.predecessor ? `${m.predecessor.memberNumber} ${name(m.predecessor)}` : "Pioneer", relationship: m.relationship || "" })))),
+    ].filter((s) => s && s.title),
   };
 };
 

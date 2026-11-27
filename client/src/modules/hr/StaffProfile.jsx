@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { FileSignature, Pencil, Trash2, UserRound } from "lucide-react";
+import { FileSignature, FileText, Pencil, Trash2, UserRound } from "lucide-react";
 import { FormModal } from "../../components/forms/Form";
 import { ReportTable } from "../../components/reports/ReportDocument";
 import { KeyFigures } from "../../components/ui/KeyFigures";
@@ -12,10 +12,13 @@ import { showError, toast } from "../../lib/toast";
 import { clearFetchCache, useFetch } from "../../lib/useFetch";
 import { Details } from "./Details";
 import { advertPath } from "./establishment";
-import { contractInputs, employeeFields } from "./staff";
+import { contractInputs, employeeFields, eslipPath, p9Path } from "./staff";
 
 const CURRENT = ["active", "suspended"];
 const NONE = "None on record";
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+/** "November 2026" for "2026-11". */
+const monthLabel = (period) => `${MONTHS[Number(period.slice(5)) - 1]} ${period.slice(0, 4)}`;
 
 const wholeMonths = (from, to) => {
   const a = new Date(from);
@@ -35,7 +38,7 @@ const StaffProfile = () => {
   const { id } = useParams();
   const navigate = useNavigate();
   const auth = useAuth();
-  const { can, label } = auth;
+  const { can, label, permissions } = auth;
   const { data: staff, loading, error, reload } = useFetch(`/hr/employees/${id}/profile`);
   const [dialog, setDialog] = useState(null); // edit | contract | correct | remove
   const [removing, setRemoving] = useState(false);
@@ -48,6 +51,10 @@ const StaffProfile = () => {
   const canEdit = can("employees", "write");
   const canContract = can("contracts", "write") && CURRENT.includes(staff.status);
   const until = staff.termination?.terminationDate || today();
+  // Their pay documents, printed from Reports: an e-slip for a month they were paid, a P9 form for a year.
+  const canPrint = Boolean(permissions?.reports?.includes("hr"));
+  const paidMonths = staff.payrolls.map((p) => p.period);
+  const years = [...new Set([...paidMonths.map((m) => m.slice(0, 4)), today().slice(0, 4)])].sort().reverse();
 
   const finish = (message) => {
     clearFetchCache();
@@ -87,6 +94,8 @@ const StaffProfile = () => {
         description={`${staff.staffNumber} · ${staff.jobTitle} · ${label("departments", staff.department)}`}
         actions={(
           <>
+            {canPrint && <Button variant="secondary" size="sm" icon={FileText} onClick={() => setDialog("p9")}>P9 form</Button>}
+            {canPrint && paidMonths.length > 0 && <Button variant="secondary" size="sm" icon={FileText} onClick={() => setDialog("eslip")}>E-slip</Button>}
             {canContract && <Button variant="secondary" size="sm" icon={FileSignature} onClick={() => setDialog("contract")}>{contract ? "Renew contract" : "Add contract"}</Button>}
             {canEdit && <Button variant="secondary" size="sm" icon={Pencil} onClick={() => setDialog("edit")}>Edit details</Button>}
             {can("employees", "delete") && <Button variant="ghost" size="sm" icon={Trash2} aria-label="Delete staff member" title="Delete" onClick={() => setDialog("remove")} />}
@@ -127,6 +136,9 @@ const StaffProfile = () => {
           ["Bank", staff.bankName],
           ["Bank account", staff.bankAccount],
           ["KRA PIN", staff.kraPin],
+          ["NSSF number", staff.nssfNumber],
+          ["SHA number", staff.shaNumber],
+          ["Statutory deductions", staff.statutoryDeductions ? "PAYE, NSSF, SHIF and housing levy taken" : "Not taken"],
           ["System account", staff.user ? `${staff.user.email}${staff.user.isActive ? "" : " (inactive)"}` : "None"],
           ...(staff.applicant ? [["Recruited through", <Link key="advert" to={advertPath(staff.applicant.advert.id)} className="text-primary-700 hover:underline">{staff.applicant.advert.advertNumber}, interview score {staff.applicant.interviewScore ?? "not recorded"}</Link>]] : []),
           ...(staff.notes ? [["Notes", staff.notes]] : []),
@@ -187,21 +199,27 @@ const StaffProfile = () => {
         }}
       />
 
-      <ReportTable
-        emptyText={NONE}
-        section={{
-          title: "Payroll",
-          columns: [
-            { key: "period", label: "Month" },
-            { key: "basicSalary", label: "Basic (KES)", type: "money" },
-            { key: "deductions", label: "Deductions (KES)", type: "money" },
-            { key: "netPay", label: "Net pay (KES)", type: "money" },
-            { key: "status", label: "Status" },
-            { key: "paidAt", label: "Paid on", type: "date" },
-          ],
-          rows: staff.payrolls.map((p) => ({ ...p, status: label("payrollStatus", p.status) })),
-        }}
-      />
+      <div>
+        <ReportTable
+          emptyText={NONE}
+          section={{
+            title: "Payroll",
+            columns: [
+              { key: "period", label: "Month" },
+              { key: "basicSalary", label: "Basic (KES)", type: "money" },
+              { key: "paye", label: "PAYE", type: "money" },
+              { key: "nssf", label: "NSSF", type: "money" },
+              { key: "shif", label: "SHIF", type: "money" },
+              { key: "housingLevy", label: "Housing levy", type: "money" },
+              { key: "otherDeductions", label: "Other", type: "money" },
+              { key: "netPay", label: "Net pay (KES)", type: "money" },
+              { key: "status", label: "Status" },
+              { key: "paidAt", label: "Paid on", type: "date" },
+            ],
+            rows: staff.payrolls.map((p) => ({ ...p, status: label("payrollStatus", p.status) })),
+          }}
+        />
+      </div>
 
       <ReportTable
         emptyText={NONE}
@@ -235,6 +253,34 @@ const StaffProfile = () => {
             ["Clearance", label("clearanceStatus", staff.termination.clearanceStatus)],
             ...(staff.termination.notes ? [["Notes", staff.termination.notes]] : []),
           ]}
+        />
+      )}
+
+      {dialog === "p9" && (
+        <FormModal
+          open
+          icon={FileText}
+          title={`P9 form for ${name}`}
+          intro={<p className="text-sm text-slate-600">The KRA tax deduction card for the year, month by month from {name}&apos;s payroll. It opens ready to print or download as a PDF.</p>}
+          fields={[{ name: "year", label: "Year of income", type: "select", options: years.map((year) => ({ value: year, label: year })), required: true }]}
+          initial={() => ({ year: paidMonths[0]?.slice(0, 4) || years[0] })}
+          submitLabel="Generate P9 form"
+          onClose={() => setDialog(null)}
+          onSubmit={async (values) => navigate(p9Path(staff.id, values.year))}
+        />
+      )}
+
+      {dialog === "eslip" && (
+        <FormModal
+          open
+          icon={FileText}
+          title={`E-slip for ${name}`}
+          intro={<p className="text-sm text-slate-600">A month&apos;s pay: earnings, each deduction and the net pay. It opens ready to print or download as a PDF.</p>}
+          fields={[{ name: "period", label: "Month", type: "select", options: paidMonths.map((month) => ({ value: month, label: monthLabel(month) })), required: true }]}
+          initial={() => ({ period: paidMonths[0] })}
+          submitLabel="Open e-slip"
+          onClose={() => setDialog(null)}
+          onSubmit={async (values) => navigate(eslipPath(staff.id, values.period))}
         />
       )}
 

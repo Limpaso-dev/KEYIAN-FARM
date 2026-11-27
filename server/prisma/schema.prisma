@@ -112,6 +112,11 @@ model Employee {
   bankName            String?
   bankAccount         String?
   kraPin              String?
+  nssfNumber          String?
+  /// The SHA (Social Health Authority) member number, for SHIF.
+  shaNumber           String?
+  /// PAYE, NSSF, SHIF and the housing levy are taken from their pay (a casual worker or intern may be left off).
+  statutoryDeductions Boolean            @default(true)
   nextOfKinName       String?
   nextOfKinNationalId String?
   nextOfKinPhone      String?
@@ -166,24 +171,54 @@ model SalaryReview {
   @@index([employeeId, effectiveDate])
 }
 
+/// A staff member's pay for a month, with the figures it was worked out
+/// with (modules/hr/statutory.js), so e-slips and P9 forms for past months
+/// stay as they were paid.
 model Payroll {
-  id            String    @id @default(uuid())
-  employeeId    String
-  period        String
-  basicSalary   Decimal   @db.Decimal(18, 2)
-  allowances    Decimal   @default(0) @db.Decimal(18, 2)
-  deductions    Decimal   @default(0) @db.Decimal(18, 2)
-  netPay        Decimal   @db.Decimal(18, 2)
-  status        String    @default("with_finance")
-  paidAt        DateTime?
-  transactionId String?   @unique
-  notes         String?
-  createdAt     DateTime  @default(now())
-  updatedAt     DateTime  @updatedAt
-  employee      Employee  @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  id              String             @id @default(uuid())
+  employeeId      String
+  period          String
+  basicSalary     Decimal            @db.Decimal(18, 2)
+  allowances      Decimal            @default(0) @db.Decimal(18, 2)
+  grossPay        Decimal            @default(0) @db.Decimal(18, 2)
+  /// PAYE, NSSF, SHIF and the housing levy are taken on this line.
+  statutory       Boolean            @default(true)
+  nssf            Decimal            @default(0) @db.Decimal(18, 2)
+  shif            Decimal            @default(0) @db.Decimal(18, 2)
+  housingLevy     Decimal            @default(0) @db.Decimal(18, 2)
+  /// Gross pay less NSSF, SHIF and the housing levy.
+  taxablePay      Decimal            @default(0) @db.Decimal(18, 2)
+  taxCharged      Decimal            @default(0) @db.Decimal(18, 2)
+  personalRelief  Decimal            @default(0) @db.Decimal(18, 2)
+  paye            Decimal            @default(0) @db.Decimal(18, 2)
+  /// The other deductions (deductionItems) added up.
+  otherDeductions Decimal            @default(0) @db.Decimal(18, 2)
+  /// Every deduction: the statutory ones and the others.
+  deductions      Decimal            @default(0) @db.Decimal(18, 2)
+  netPay          Decimal            @db.Decimal(18, 2)
+  status          String             @default("with_finance")
+  paidAt          DateTime?
+  transactionId   String?            @unique
+  notes           String?
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+  employee        Employee           @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  deductionItems  PayrollDeduction[]
 
   @@unique([employeeId, period])
   @@index([period, status])
+}
+
+/// A deduction other than the statutory ones: a salary advance, a loan repayment, welfare.
+model PayrollDeduction {
+  id        String  @id @default(uuid())
+  payrollId String
+  name      String
+  amount    Decimal @db.Decimal(18, 2)
+  position  Int     @default(0)
+  payroll   Payroll @relation(fields: [payrollId], references: [id], onDelete: Cascade)
+
+  @@index([payrollId])
 }
 
 model DisciplinaryCase {

@@ -2,6 +2,7 @@ import "dotenv/config";
 import app from "./app.js";
 import prisma, { connectPrisma, disconnectPrisma } from "./config/prisma.js";
 import { ensureReferenceData } from "./lib/referenceData.js";
+import { refreshPayroll } from "./modules/hr/payroll.js";
 
 const PORT = process.env.PORT || 5000;
 
@@ -15,6 +16,8 @@ const startServer = async () => {
   await connectPrisma();
   try {
     await ensureReferenceData(prisma);
+    const refreshed = await refreshPayroll(prisma);
+    if (refreshed) console.log(`Worked out the statutory deductions on ${refreshed} unpaid payroll line(s)`);
   } catch (error) {
     await disconnectPrisma();
     throw error;

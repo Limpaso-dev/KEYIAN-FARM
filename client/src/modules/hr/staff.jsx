@@ -2,6 +2,9 @@ import { Link } from "react-router-dom";
 import { fullName, today } from "../../lib/format";
 
 export const staffPath = (id) => `/hr/staff/${id}`;
+/** Under Reports: a staff member's e-slip for a month ("YYYY-MM"), and their P9 form for a year. */
+export const eslipPath = (employeeId, period) => `/reports?department=hr&part=payslips&period=month&date=${period}-01&employeeId=${employeeId}`;
+export const p9Path = (employeeId, year) => `/reports?department=hr&part=p9&period=year&date=${year}-01-01&employeeId=${employeeId}`;
 
 // The contract type that usually goes with an employment type.
 const CONTRACT_FOR = { permanent: "permanent", contract: "fixed_term", casual: "casual", intern: "fixed_term" };
@@ -51,11 +54,14 @@ export const employeeFields = (ctx, row) => {
     { name: "bankName", label: "Bank" },
     { name: "bankAccount", label: "Bank account" },
     { name: "kraPin", label: "KRA PIN" },
+    { name: "nssfNumber", label: "NSSF number" },
+    { name: "shaNumber", label: "SHA number", help: "For SHIF" },
+    { name: "statutoryDeductions", label: "Statutory deductions", type: "checkbox", checkboxLabel: "Take PAYE, NSSF, SHIF and the housing levy from their pay", help: "Clear it for a casual worker or intern they do not apply to" },
     { name: "notes", label: "Notes", type: "textarea" },
   ];
 };
 
-export const registrationDefaults = () => ({ employmentType: "permanent", dateHired: today(), contractType: "permanent", contractStart: today(), dependants: 0 });
+export const registrationDefaults = () => ({ employmentType: "permanent", dateHired: today(), contractType: "permanent", contractStart: today(), dependants: 0, statutoryDeductions: true });
 
 export const staff = {
   resource: "employees",

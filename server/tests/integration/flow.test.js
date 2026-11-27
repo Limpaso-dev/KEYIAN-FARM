@@ -133,13 +133,27 @@ if (!url) {
     assert.equal(firstContract.status, "active");
     assert.equal(firstContract.contractType, "permanent");
 
-    // Generating the month sends it straight to Finance.
+    // Generating the month sends it straight to Finance, with PAYE, NSSF, SHIF and the housing levy worked out:
+    // on KES 20,000, NSSF 1,200, SHIF 550 and the levy 300 leave 17,950 taxable, under the bands' first 24,000: no PAYE.
     const period = today.slice(0, 7);
     await call("hrHead", "POST", "/hr/payroll/generate", { period });
     const [line] = await call("accounts", "GET", `/hr/payroll?status=with_finance&period=${period}`);
     assert.equal(line.employeeId, employee.id);
-    // Staff get no allowances: only deductions can be set, and an allowance sent is ignored.
-    assert.equal((await call("hrHead", "PUT", `/hr/payroll/${line.id}`, { allowances: 2000, deductions: 1000 })).allowances, 0);
+    const figures = (row) => ["grossPay", "nssf", "shif", "housingLevy", "taxablePay", "paye", "otherDeductions", "deductions", "netPay"].map((key) => row[key]);
+    assert.deepEqual(figures(line), [20000, 1200, 550, 300, 17950, 0, 0, 2050, 17950]);
+    assert.equal(line.statutory, true);
+    // Staff get no allowances: an allowance sent is ignored. Other deductions are named, each more than zero.
+    const adjust = (body, options) => call("hrHead", "PUT", `/hr/payroll/${line.id}`, body, options);
+    await adjust({ deductionItems: [{ name: "Salary advance", amount: 0 }] }, { expect: 400 });
+    await adjust({ deductionItems: [{ name: "", amount: 500 }] }, { expect: 400 });
+    await adjust({ deductionItems: [{ name: "Loan", amount: 18000 }] }, { expect: 409 });
+    const advanced = await adjust({ allowances: 2000, deductions: 1, deductionItems: [{ name: "Salary advance", amount: 1000 }] });
+    assert.deepEqual([advanced.allowances, advanced.deductionItems.map((d) => [d.name, d.amount])], [0, [["Salary advance", 1000]]]);
+    assert.deepEqual(figures(advanced), [20000, 1200, 550, 300, 17950, 0, 1000, 3050, 16950]);
+    // Statutory deductions can be left off a line; generating the month again leaves it as it is.
+    assert.deepEqual(figures(await adjust({ statutory: false })), [20000, 0, 0, 0, 0, 0, 1000, 1000, 19000]);
+    await adjust({ statutory: true });
+    assert.equal((await call("hrHead", "POST", "/hr/payroll/generate", { period })).updated, 0);
 
     // A salary review reaches the staff record, the contract and unpaid payroll.
     await call("hrHead", "POST", "/hr/salary-reviews", { employeeId: employee.id, reviewType: "promotion", effectiveDate: "2099-01-01", newSalary: 90000, reason: "Too early" }, { expect: 400 });
@@ -149,19 +163,20 @@ if (!url) {
     assert.equal(promoted.jobTitle, "Senior clerk");
     assert.equal(promoted.jobGroup, "G5");
     assert.equal((await call("hrHead", "GET", `/hr/contracts/${firstContract.id}`)).salary, 25000);
+    // The unpaid line is worked out again on the new salary, keeping its other deductions.
     const repriced = await call("hrHead", "GET", `/hr/payroll/${line.id}`);
     assert.equal(repriced.basicSalary, 25000);
-    assert.equal(repriced.netPay, 24000);
+    assert.deepEqual(figures(repriced), [25000, 1500, 687.5, 375, 22437.5, 0, 1000, 3562.5, 21437.5]);
 
     const paid = await call("accounts", "POST", `/hr/payroll/${line.id}/pay`, { accountId: cashId, date: today });
     assert.equal(paid.status, "paid");
-    assert.equal(paid.netPay, 24000);
+    assert.equal(paid.netPay, 21437.5);
     const salary = (await call("accounts", "GET", "/accounts/transactions?category=salaries")).find((t) => t.sourceId === line.id);
-    assert.deepEqual([salary.type, salary.amount, salary.department, salary.description], ["expense", 24000, "sales", `Salary ${period} - Mary Wanjiku`]);
+    assert.deepEqual([salary.type, salary.amount, salary.department, salary.description], ["expense", 21437.5, "sales", `Salary ${period} - Mary Wanjiku`]);
     await call("accounts", "POST", `/hr/payroll/${line.id}/pay`, { accountId: cashId, date: today }, { expect: 409 });
     await call("hrHead", "PUT", `/hr/payroll/${line.id}`, { allowances: 1 }, { expect: 409 });
     await call("hrHead", "POST", "/hr/salary-reviews", { employeeId: employee.id, reviewType: "adjustment", effectiveDate: today, newSalary: 27000, reason: "Paid payroll stays as it was" });
-    assert.equal((await call("hrHead", "GET", `/hr/payroll/${line.id}`)).netPay, 24000);
+    assert.equal((await call("hrHead", "GET", `/hr/payroll/${line.id}`)).netPay, 21437.5);
 
     // Contracts are renewed from the profile; the old one is marked renewed.
     await call("hrHead", "POST", "/hr/contracts", { employeeId: employee.id, contractType: "fixed_term", startDate: today }, { expect: 400 });
@@ -271,6 +286,95 @@ if (!url) {
     await call("hrHead", "DELETE", `/hr/job-adverts/${advert.id}`, null, { expect: 409 });
     // Leave the reports below as they were.
     await call("hrHead", "POST", "/hr/terminations", { employeeId: staffMember.id, terminationType: "contract_end", terminationDate: today, reason: "End of test" });
+  });
+
+  test("HR reports: each part on its own; e-slips and P9 forms for every staff member or one", async () => {
+    const year = today.slice(0, 4);
+    const peter = await call("hrHead", "POST", "/hr/employees", registration({ firstName: "Peter", lastName: "Otieno", department: "livestock", jobTitle: "Herdsman", basicSalary: 50000, kraPin: "A012345678Z", nssfNumber: "NSSF-77", shaNumber: "SHA-88" }));
+    const casual = await call("hrHead", "POST", "/hr/employees", registration({ firstName: "Jane", lastName: "Mutai", employmentType: "casual", contractType: "casual", basicSalary: 12000, statutoryDeductions: false }));
+    assert.deepEqual([peter.statutoryDeductions, casual.statutoryDeductions], [true, false]);
+    await call("hrHead", "POST", "/hr/payroll/generate", { period: `${year}-01` });
+    await call("hrHead", "POST", "/hr/payroll/generate", { period: `${year}-02` });
+    const [february] = await call("hrHead", "GET", `/hr/payroll?period=${year}-02&employeeId=${peter.id}`);
+    await call("hrHead", "PUT", `/hr/payroll/${february.id}`, { deductionItems: [{ name: "Welfare", amount: 500 }] });
+    // Statutory deductions do not apply to the casual worker: none are taken.
+    const [casualLine] = await call("hrHead", "GET", `/hr/payroll?period=${year}-02&employeeId=${casual.id}`);
+    assert.deepEqual([casualLine.statutory, casualLine.deductions, casualLine.netPay], [false, 0, 12000]);
+    const report = (query) => call("hrHead", "GET", `/reports/department?department=hr&${query}`);
+
+    // An e-slip: the staff member, the pay with each deduction, the net pay, and how PAYE was worked out.
+    const slips = await report(`part=payslips&period=month&date=${year}-02-01&employeeId=${peter.id}`);
+    assert.equal(slips.reports.length, 1);
+    const [slip] = slips.reports;
+    assert.equal(slip.heading, `E-slip - February ${year}: Peter Otieno (${peter.staffNumber})`);
+    assert.deepEqual(slip.signatures, []);
+    const facts = Object.fromEntries(slip.summary.map((s) => [s.label, s.value]));
+    assert.deepEqual([facts["KRA PIN"], facts["NSSF no."], facts["SHA no."], facts.Payment], ["A012345678Z", "NSSF-77", "SHA-88", "With Finance"]);
+    assert.equal(slip.summary.length, 10);
+    assert.deepEqual(slip.sections.map((s) => s.title), ["Pay", "How PAYE was worked out"]);
+    const pay = slip.sections[0];
+    assert.deepEqual(pay.rows.map((r) => [r.item, r.value, r.item2, r.value2]), [
+      ["Basic salary", "50,000.00", "PAYE", "5,845.85"], ["", "", "NSSF", "3,000.00"], ["", "", "SHIF", "1,375.00"], ["", "", "Housing levy", "750.00"], ["", "", "Welfare", "500.00"], ["", "", "Total deductions", "11,470.85"],
+    ]);
+    assert.deepEqual([pay.totalLabel, pay.totals.value, pay.totals.item2, pay.totals.value2], ["Gross pay", "50,000.00", "Net pay", "38,529.15"]);
+    assert.deepEqual(slip.sections[1].rows, [{ gross: 50000, nssf: 3000, shif: 1375, levy: 750, taxable: 44875, tax: 8245.85, relief: 2400, paye: 5845.85 }]);
+    // Every staff member's for the month; a month without payroll says so.
+    const februaryLines = await call("hrHead", "GET", `/hr/payroll?period=${year}-02`);
+    assert.equal((await report(`part=payslips&period=month&date=${year}-02-01`)).reports.length, februaryLines.length);
+    const none = (await report(`part=payslips&period=month&date=${Number(year) - 1}-06-01`)).reports;
+    assert.deepEqual([none.length, none[0].heading, none[0].sections[0].rows.length, none[0].sections[0].emptyText], [1, `E-slips - June ${Number(year) - 1}`, 0, `No payroll for June ${Number(year) - 1}.`]);
+
+    // A P9 form: the year month by month, A to O, with its totals.
+    const [p9] = (await report(`part=p9&period=year&date=${today}&employeeId=${peter.id}`)).reports;
+    assert.equal(p9.heading, `P9A Tax deduction card ${year}: Peter Otieno (${peter.staffNumber})`);
+    const card = p9.sections[0];
+    assert.equal(card.columns.length, 16);
+    assert.deepEqual(["a", "d", "e", "f", "g", "j", "k", "l", "m", "o"].map((key) => card.rows[0][key]), [50000, 50000, 3000, 750, 1375, 5125, 44875, 8245.85, 2400, 5845.85]);
+    assert.deepEqual([card.rows[1].month, card.rows[1].k, card.rows[2].month, card.rows[2].a], ["February", 44875, "March", ""]);
+    assert.deepEqual([card.totals.d, card.totals.k, card.totals.o], [100000, 89750, 11691.7]);
+    const who = Object.fromEntries(p9.summary.map((s) => [s.label, s.value]));
+    assert.deepEqual([who["Employee's main name"], who["Employee's other names"], who["Employee's PIN"], who["Year of income"], who["Employer's name"]], ["Otieno", "Peter", "A012345678Z", year, "Keiyian Farmers Cooperative Society Ltd"]);
+    // One form for each staff member paid in the year.
+    const paidThisYear = new Set((await call("hrHead", "GET", "/hr/payroll")).filter((line) => line.period.startsWith(`${year}-`)).map((line) => line.employeeId));
+    assert.equal((await report(`part=p9&period=year&date=${today}`)).reports.length, paidThisYear.size);
+
+    // Printed: PDF and Excel, named for the staff member.
+    const file = (query) => call("hrHead", "GET", `/reports/department?department=hr&${query}`, null, { raw: true });
+    const slipPdf = await file(`part=payslips&period=month&date=${year}-02-01&employeeId=${peter.id}&format=pdf`);
+    assert.equal(slipPdf.headers.get("content-type"), "application/pdf");
+    assert.match(slipPdf.headers.get("content-disposition"), new RegExp(`keiyian-hr-e-slips-${peter.staffNumber}-${year}-02\\.pdf`));
+    assert.match((await file(`part=p9&period=year&date=${today}&employeeId=${peter.id}&format=pdf`)).headers.get("content-disposition"), new RegExp(`keiyian-hr-p9-forms-${peter.staffNumber}-${year}\\.pdf`));
+    assert.match(await (await file(`part=p9&period=year&date=${today}&employeeId=${peter.id}&format=csv`)).text(), /Tax deduction card/);
+
+    // The reports: staff, payroll (with what goes to KRA, NSSF and SHA), contracts, reviews, discipline, terminations, members.
+    const part = async (name) => (await report(`part=${name}&period=month&date=${year}-02-01`)).reports[0];
+    const staffPart = await part("staff");
+    assert.deepEqual(staffPart.sections.map((s) => s.title), ["Staff by department", "Active staff", "New staff"]);
+    assert.ok(staffPart.sections[1].rows.some((r) => r.name === "Peter Otieno" && r.salary === 50000));
+    const payrollPart = await part("payroll");
+    assert.deepEqual(payrollPart.sections.map((s) => s.title), [`Payroll - February ${year}`, "Statutory deductions to remit", "Payroll by department", "Other deductions"]);
+    const total = (key) => Math.round(februaryLines.reduce((sum, line) => sum + line[key], 0) * 100) / 100;
+    const remit = Object.fromEntries(payrollPart.sections[1].rows.map((r) => [r.deduction, [r.staff, r.employer, r.total]]));
+    assert.deepEqual(remit.PAYE, [total("paye"), "", total("paye")]);
+    assert.deepEqual(remit.NSSF, [total("nssf"), total("nssf"), Math.round(total("nssf") * 200) / 100]);
+    assert.deepEqual(remit["Housing levy"], [total("housingLevy"), total("housingLevy"), Math.round(total("housingLevy") * 200) / 100]);
+    assert.deepEqual(payrollPart.sections[3].rows.map((r) => [r.staff, r.deduction, r.amount]), [[`${peter.staffNumber} Peter Otieno`, "Welfare", 500]]);
+    assert.equal(payrollPart.summary.find((s) => s.label === "Payroll net pay").value, total("netPay"));
+    for (const [name, titles] of [
+      ["contracts", ["Contracts starting", "Contracts ending in the next 60 days", "Active contracts"]],
+      ["reviews", ["Salary reviews and promotions"]],
+      ["disciplinary", ["Disciplinary cases", "Cases by staff member"]],
+      ["terminations", ["Terminations"]],
+      ["members", ["Members register", "Members registered / succeeded"]],
+    ]) assert.deepEqual((await part(name)).sections.map((s) => s.title), titles, name);
+    assert.ok((await part("members")).sections[0].rows.length >= 1);
+    // The full report carries the reports, not the staff documents.
+    const full = (await report(`period=month&date=${year}-02-01`)).reports;
+    assert.equal(full.length, 1);
+    assert.ok(full[0].sections.some((s) => s.title === "Statutory deductions to remit") && !full[0].sections.some((s) => s.title.startsWith("Tax deduction card")));
+    // HR's own: other departments cannot print them.
+    await call("sales", "GET", `/reports/department?department=hr&part=payslips&period=month&date=${year}-02-01`, null, { expect: 403 });
+    await call("accounts", "GET", `/reports/department?department=hr&part=p9&period=year&date=${today}`, null, { expect: 403 });
   });
 
   let rawMilkId; let freshId; let malaId; let yoghurtId;
@@ -1355,7 +1459,7 @@ if (!url) {
     const byDepartment = all.sections.find((s) => s.title === "Income and expenses by department");
     assert.deepEqual(byDepartment.rows.map((r) => r.department), ["HR", "Livestock", "Milk Value Addition", "Sales", "Stores", "Tea", "Sugarcane", "Coffee", "Accounts", "Dispensary", "Rentals"]);
     const row = (name) => byDepartment.rows.find((r) => r.department === name);
-    assert.deepEqual([row("Rentals").income, row("Sales").expenses, row("HR").expenses, row("Livestock").expenses], [500000, 24000, 4000, 72000]);
+    assert.deepEqual([row("Rentals").income, row("Sales").expenses, row("HR").expenses, row("Livestock").expenses], [500000, 21437.5, 4000, 72000]);
     assert.ok(!titles(all).some((t) => t.includes("by category")));
     assert.ok(all.sections.find((s) => s.title === "Expense entries").columns.some((c) => c.label === "Department"));
     const rentals = await report("dept-rentals");
@@ -1414,7 +1518,7 @@ if (!url) {
 
     // Sales and MVA print their sheets one at a time too; the sidebar reads the list from /meta.
     const meta = await call("sales", "GET", "/meta");
-    assert.deepEqual(Object.fromEntries(Object.entries(meta.reportParts).map(([d, parts]) => [d, parts.map((p) => p.key)])), { mva: ["production", "output"], sales: ["vehicles", "store", "local"], stores: ["out", "received", "stock"], livestock: ["herd", "milk", "calvings", "vaccinations", "health", "feeds"], accounts: ["raised", "approved", "declined", "departments", "dept-hr", "dept-livestock", "dept-mva", "dept-sales", "dept-stores", "dept-tea", "dept-sugarcane", "dept-coffee", "dept-accounts", "dept-dispensary", "dept-rentals"], crops: ["summary", "sugarcane", "tea", "coffee", "fodder"] });
+    assert.deepEqual(Object.fromEntries(Object.entries(meta.reportParts).map(([d, parts]) => [d, parts.map((p) => p.key)])), { hr: ["staff", "payroll", "contracts", "reviews", "disciplinary", "terminations", "members", "payslips", "p9"], mva: ["production", "output"], sales: ["vehicles", "store", "local"], stores: ["out", "received", "stock"], livestock: ["herd", "milk", "calvings", "vaccinations", "health", "feeds"], accounts: ["raised", "approved", "declined", "departments", "dept-hr", "dept-livestock", "dept-mva", "dept-sales", "dept-stores", "dept-tea", "dept-sugarcane", "dept-coffee", "dept-accounts", "dept-dispensary", "dept-rentals"], crops: ["summary", "sugarcane", "tea", "coffee", "fodder"] });
     const salesPart = async (part) => (await call("sales", "GET", `/reports/department?department=sales&part=${part}&period=day&date=${today}`)).reports[0];
     assert.deepEqual((await salesPart("vehicles")).sections.map((s) => s.title), ["Vehicles", "Vehicle trips and money"]);
     assert.deepEqual((await salesPart("store")).sections.map((s) => s.title), ["Store"]);

@@ -105,10 +105,10 @@ const RunningHeader = ({ heading, meta }) => (
   </div>
 );
 
-/** Sign-off lines, as on the cooperative's paper reports. */
-const SignOff = () => (
+/** Sign-off lines, as on the cooperative's paper reports; none on a staff document (an e-slip, a P9 form). */
+const SignOff = ({ roles }) => (roles.length === 0 ? <div data-m="signoff" /> : (
   <div className="report-signoff" data-m="signoff">
-    {SIGN_OFF.map((role) => (
+    {roles.map((role) => (
       <div key={role} className="report-signoff-row">
         <span>{role}:</span>
         <span className="report-signoff-line" />
@@ -119,7 +119,8 @@ const SignOff = () => (
       </div>
     ))}
   </div>
-);
+));
+const rolesOf = (report) => report.signatures ?? SIGN_OFF;
 
 /** One table, or the part of it on one page (rows from <= i < to). Measuring draws it whole, with both titles. */
 const SheetTable = ({ table, block, measuring = false }) => {
@@ -204,24 +205,27 @@ const Footer = ({ meta, number, count }) => (
   </footer>
 );
 
-/** The pages, each report's in its own .report-document. */
+/** The pages, each report's in its own .report-document, numbered within it ("Page 2 of 3" of that report). */
 const Pages = ({ plan }) => {
   const { layout, meta, pages } = plan;
-  return layout.map(({ report, tables }, r) => (
-    <article key={`${report.department}-${report.part || ""}-${r}`} className="report-document" aria-label={report.heading}>
-      {pages.map((page, index) => page.report === r && (
-        <div key={index} className="report-sheet">
-          <div className="report-sheet-body">
-            {page.first ? <SheetHeader heading={report.heading} meta={meta} /> : <RunningHeader heading={report.heading} meta={meta} />}
-            {page.blocks.map((block) => (block.type === "signoff"
-              ? <SignOff key="signoff" />
-              : <SheetTable key={`${block.table}-${block.from}`} table={tables[block.table]} block={block} />))}
+  return layout.map(({ report, tables }, r) => {
+    const own = pages.filter((page) => page.report === r);
+    return (
+      <article key={`${report.department}-${report.part || ""}-${r}`} className="report-document" aria-label={report.heading}>
+        {own.map((page, index) => (
+          <div key={index} className="report-sheet">
+            <div className="report-sheet-body">
+              {page.first ? <SheetHeader heading={report.heading} meta={meta} /> : <RunningHeader heading={report.heading} meta={meta} />}
+              {page.blocks.map((block) => (block.type === "signoff"
+                ? <SignOff key="signoff" roles={rolesOf(report)} />
+                : <SheetTable key={`${block.table}-${block.from}`} table={tables[block.table]} block={block} />))}
+            </div>
+            <Footer meta={meta} number={index + 1} count={own.length} />
           </div>
-          <Footer meta={meta} number={index + 1} count={pages.length} />
-        </div>
-      ))}
-    </article>
-  ));
+        ))}
+      </article>
+    );
+  });
 };
 
 /** Scales the pages down to fit a narrower screen (a phone shows a whole page; pinch to read). */
@@ -273,7 +277,7 @@ export const ReportSheets = ({ reports, meta }) => {
                 <SheetHeader heading={report.heading} meta={meta} />
                 <RunningHeader heading={report.heading} meta={meta} />
                 {tables.map((table, t) => <SheetTable key={t} table={table} measuring />)}
-                <SignOff />
+                <SignOff roles={rolesOf(report)} />
               </div>
             </div>
           ))}

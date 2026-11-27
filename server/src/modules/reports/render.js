@@ -13,7 +13,8 @@ import { SHEET, fitColumns, paginate } from "./layout.js";
 // system generated report." with the time and the page number. The PDF is
 // A4 landscape, paged the same way as the report on screen (see layout.js).
 //
-// A report: { heading, summary: [{ label, value, type? }], sections: [{ title, columns, rows, totals?, totalLabel?, emptyText? }] }
+// A report: { heading, summary: [{ label, value, type? }], sections: [{ title, columns, rows, totals?, totalLabel?, emptyText? }], signatures? }
+// signatures: the sign-off lines it ends with (none for an e-slip or a P9 form). Each report numbers its own pages.
 
 export const ORGANISATION = "Keiyian Farmers Cooperative Society Ltd";
 export const MOTTO = "Nuru ya Jamii";
@@ -268,17 +269,19 @@ export const toPdf = (reports, meta) => new Promise((resolve, reject) => {
   };
 
   const SIGN_ROW = 26;
-  const signOffHeight = 12 + signatures.length * SIGN_ROW;
-  const drawSignOff = () => {
+  const rolesOf = (report) => report.signatures ?? signatures;
+  const signOffHeight = (roles) => (roles.length ? 12 + roles.length * SIGN_ROW : 0);
+  const drawSignOff = (roles) => {
+    if (!roles.length) return;
     // Three ruled lines across the page: name, signature and date.
-    const label = Math.max(...signatures.map((role) => widthOf(`${role}:`, REGULAR, 9))) + 10;
+    const label = Math.max(...roles.map((role) => widthOf(`${role}:`, REGULAR, 9))) + 10;
     const nameEnd = MARGIN + CONTENT_WIDTH * 0.5;
     const signatureAt = nameEnd + 18;
     const signatureEnd = MARGIN + CONTENT_WIDTH * 0.77;
     const dateAt = signatureEnd + 18;
     const end = MARGIN + CONTENT_WIDTH;
-    let y = BODY_BOTTOM - signOffHeight + 12;
-    for (const role of signatures) {
+    let y = BODY_BOTTOM - signOffHeight(roles) + 12;
+    for (const role of roles) {
       const base = y + 14;
       doc.fillColor(INK).font(REGULAR).fontSize(9);
       doc.text(`${role}:`, MARGIN, base - 9, { lineBreak: false });
@@ -343,11 +346,14 @@ export const toPdf = (reports, meta) => new Promise((resolve, reject) => {
     tables: [...(report.summary.length ? [summaryGrid(report)] : []), ...report.sections].map(measureTable),
     header: drawHeader(report, false),
     runningHeader: drawRunningHeader(report, false),
+    signOff: signOffHeight(rolesOf(report)),
   }));
+  // Each report numbers its own pages: "Page 2 of 3" of that report.
+  const pagesOf = (r) => pages.filter((page) => page.report === r);
   const pages = paginate(measured.map((m) => ({
     header: m.header,
     runningHeader: m.runningHeader,
-    signOff: signOffHeight,
+    signOff: m.signOff,
     tables: m.tables.map((t) => ({ title: titleHeight, continuedTitle: titleHeight, head: t.head, rows: t.rows, foot: t.foot })),
   })), { page: BODY_HEIGHT, gap: TABLE_GAP });
 
@@ -357,10 +363,11 @@ export const toPdf = (reports, meta) => new Promise((resolve, reject) => {
     const { tables } = measured[page.report];
     let y = MARGIN + (page.first ? drawHeader(report, true) : drawRunningHeader(report, true));
     for (const block of page.blocks) {
-      if (block.type === "signoff") drawSignOff();
+      if (block.type === "signoff") drawSignOff(rolesOf(report));
       else y += drawFragment(tables[block.table], block, y) + TABLE_GAP;
     }
-    drawFooter(index + 1, pages.length);
+    const own = pagesOf(page.report);
+    drawFooter(own.indexOf(page) + 1, own.length);
   });
   doc.end();
 });

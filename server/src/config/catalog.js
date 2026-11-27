@@ -270,6 +270,19 @@ export const OPTIONS = {
  * rest of the department's report.
  */
 export const REPORT_PARTS = {
+  // documents: printed one per staff member (reports/hrDocuments.js), for a month (period) or a year,
+  // for every staff member or one (perStaff); not part of the full report.
+  hr: [
+    { key: "staff", title: "Staff report" },
+    { key: "payroll", title: "Payroll report" },
+    { key: "contracts", title: "Contracts report" },
+    { key: "reviews", title: "Salary reviews report" },
+    { key: "disciplinary", title: "Disciplinary report" },
+    { key: "terminations", title: "Terminations report" },
+    { key: "members", title: "Members report" },
+    { key: "payslips", title: "E-slips", short: "E-slips", group: "Pay documents", documents: true, perStaff: true, period: "month" },
+    { key: "p9", title: "P9 forms", short: "P9 forms", group: "Pay documents", documents: true, perStaff: true, period: "year" },
+  ],
   mva: [{ key: "production", title: "Production report" }, { key: "output", title: "Product output" }],
   sales: [{ key: "vehicles", title: "Vehicles register" }, { key: "store", title: "Store register" }, { key: "local", title: "Local sales register" }],
   stores: [{ key: "out", title: "Stock out" }, { key: "received", title: "Goods received" }, { key: "stock", title: "Stock remaining" }],

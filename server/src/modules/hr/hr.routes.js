@@ -6,9 +6,11 @@ import { crud, inTransaction, listQuery } from "../../lib/crud.js";
 import { badRequest, conflict, notFound, ok } from "../../lib/http.js";
 import { nextCode, nextNumber } from "../../lib/numbers.js";
 import { isoDay, nairobiToday } from "../../lib/periods.js";
-import { parseBody, round2 } from "../../lib/validate.js";
+import { parseBody } from "../../lib/validate.js";
 import { accountDepartmentOf } from "../../config/catalog.js";
 import { recordTransaction } from "../accounts/ledger.js";
+import { deductionItemsOf, differs, totalOf, workOut } from "./payroll.js";
+import { payrollFigures } from "./statutory.js";
 
 const router = express.Router();
 const employeeBrief = { select: { id: true, staffNumber: true, firstName: true, lastName: true, department: true, jobTitle: true } };
@@ -59,6 +61,9 @@ const employeeFields = {
   bankName: "string",
   bankAccount: "string",
   kraPin: "string",
+  nssfNumber: "string",
+  shaNumber: "string",
+  statutoryDeductions: "bool",
   nextOfKinName: "string",
   nextOfKinNationalId: "string",
   nextOfKinPhone: "string",
@@ -213,8 +218,6 @@ router.get("/contracts-expiring", allow("contracts", "read"), async (req, res) =
 // yet paid from the month it takes effect. Paid payroll is history.
 // ---------------------------------------------------------------------
 const PERIOD = /^\d{4}-(0[1-9]|1[0-2])$/;
-// Staff get no allowances: net pay is the basic salary less deductions (lines from before keep theirs).
-const netPay = ({ basicSalary, allowances = 0, deductions = 0 }) => round2(Number(basicSalary) + Number(allowances) - Number(deductions));
 
 const reviewRouter = express.Router();
 reviewRouter.post("/", allow("salaryReviews", "write"), async (req, res) => {
@@ -250,10 +253,9 @@ reviewRouter.post("/", allow("salaryReviews", "write"), async (req, res) => {
     const unpaid = await tx.payroll.findMany({
       where: { employeeId: employee.id, status: { not: "paid" }, period: { gte: isoDay(data.effectiveDate).slice(0, 7) } },
     });
+    // Each is worked out again on the new salary: its statutory deductions follow it.
     for (const line of unpaid) {
-      const net = netPay({ ...line, basicSalary: data.newSalary });
-      if (net < 0) throw conflict(`The deductions on the ${line.period} payroll are more than the new salary. Reduce them first.`);
-      await tx.payroll.update({ where: { id: line.id }, data: { basicSalary: data.newSalary, netPay: net } });
+      await tx.payroll.update({ where: { id: line.id }, data: { basicSalary: data.newSalary, ...workOut(line, { basicSalary: data.newSalary }) } });
     }
     await audit(tx, { user: req.user, action: "salary_review", entity: "employee", entityId: employee.id, before: employee, after: created });
     return created;
@@ -275,29 +277,46 @@ router.use("/salary-reviews", crud({
 
 // ---------------------------------------------------------------------
 // Payroll: HR generates the month and it goes straight to Accounts to pay.
-// HR can still adjust a line until it has been paid.
+// Each line carries PAYE, NSSF, SHIF and the housing levy, worked out from
+// the gross pay (./statutory.js) unless they do not apply to the staff
+// member, and any other deductions HR enters. HR can adjust a line until it
+// has been paid.
 // ---------------------------------------------------------------------
 const payrollRouter = express.Router();
+const payrollInclude = { ...withEmployee, deductionItems: { orderBy: { position: "asc" } } };
 
 payrollRouter.post("/generate", allow("payroll", "write"), async (req, res) => {
   const period = String(req.body.period || "");
   if (!PERIOD.test(period)) throw badRequest("Choose a payroll month (YYYY-MM)");
-  const created = await inTransaction(async (tx) => {
+  const { created, updated } = await inTransaction(async (tx) => {
     const employees = await tx.employee.findMany({ where: { status: "active" } });
-    const existing = new Set((await tx.payroll.findMany({ where: { period }, select: { employeeId: true } })).map((row) => row.employeeId));
-    const rows = employees.filter((employee) => !existing.has(employee.id)).map((employee) => ({
+    const lines = await tx.payroll.findMany({ where: { period } });
+    const onPayroll = new Set(lines.map((row) => row.employeeId));
+    const rows = employees.filter((employee) => !onPayroll.has(employee.id)).map((employee) => ({
       employeeId: employee.id,
       period,
       basicSalary: employee.basicSalary,
       allowances: 0,
-      deductions: 0,
-      netPay: employee.basicSalary,
+      statutory: employee.statutoryDeductions,
+      ...payrollFigures({ basicSalary: employee.basicSalary, period, statutory: employee.statutoryDeductions }),
     }));
     if (rows.length) await tx.payroll.createMany({ data: rows });
-    await audit(tx, { user: req.user, action: "generate_payroll", entity: "payroll", metadata: { period, created: rows.length } });
-    return rows.length;
+    // The month's lines not yet paid are worked out again, in case a rate has changed since.
+    let refreshed = 0;
+    for (const line of lines.filter((row) => row.status !== "paid")) {
+      const figures = workOut(line);
+      if (!differs(line, figures)) continue;
+      await tx.payroll.update({ where: { id: line.id }, data: figures });
+      refreshed += 1;
+    }
+    await audit(tx, { user: req.user, action: "generate_payroll", entity: "payroll", metadata: { period, created: rows.length, updated: refreshed } });
+    return { created: rows.length, updated: refreshed };
   });
-  ok(res, { period, created }, 201, { message: created ? `${created} payroll line(s) for ${period} sent to Finance for payment` : `Everyone is already on the ${period} payroll` });
+  const message = [
+    created ? `${created} payroll line(s) for ${period} sent to Finance for payment` : `Everyone is already on the ${period} payroll`,
+    updated ? `${updated} line(s) worked out again` : "",
+  ].filter(Boolean).join("; ");
+  ok(res, { period, created, updated }, 201, { message });
 });
 
 const editable = (payroll) => {
@@ -336,20 +355,25 @@ payrollRouter.post("/:id/pay", allow("payroll", "pay"), async (req, res) => {
   ok(res, row);
 });
 
+// A line is changed by its basic salary (a part month, say), whether statutory
+// deductions apply, and its other deductions; everything else is worked out.
 router.use("/payroll", crud({
   router: payrollRouter,
   resource: "payroll",
   model: "payroll",
-  fields: { employeeId: "id!", period: "string!", basicSalary: "decimal!", deductions: "decimal", notes: "text" },
-  updateFields: { deductions: "decimal", notes: "text" },
-  include: withEmployee,
+  fields: {},
+  updateFields: { basicSalary: "decimal", statutory: "bool", notes: "text" },
+  include: payrollInclude,
   filters: ["period", "status", "employeeId"],
   orderBy: [{ period: "desc" }, { createdAt: "asc" }],
-  prepare: (data, { existing }) => {
-    if (existing) editable(existing);
-    if (!existing && !PERIOD.test(data.period)) throw badRequest("Period must be in the form YYYY-MM");
-    data.netPay = netPay({ ...existing, ...data });
-    if (data.netPay < 0) throw badRequest("Deductions cannot be more than the salary");
+  create: false,
+  prepare: (data, { req, existing }) => {
+    editable(existing);
+    if (data.basicSalary === null) delete data.basicSalary;
+    if (data.statutory === null) delete data.statutory;
+    const items = req.body.deductionItems !== undefined ? deductionItemsOf(req.body.deductionItems) : null;
+    Object.assign(data, workOut(existing, { basicSalary: data.basicSalary, statutory: data.statutory, otherDeductions: items ? totalOf(items) : undefined }));
+    if (items) data.deductionItems = { deleteMany: {}, create: items };
   },
   beforeDelete: (payroll) => editable(payroll),
 }));
