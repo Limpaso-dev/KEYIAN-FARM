@@ -8,9 +8,13 @@ export const refs = {
   members: { path: "/hr/members", params: { status: "active" }, label: (m) => `${m.memberNumber} - ${fullName(m)}` },
   allMembers: { path: "/hr/members", label: (m) => `${m.memberNumber} - ${fullName(m)}` },
 
-  animals: { path: "/livestock/animals", params: { status: "active" }, label: (a) => `${a.tagNumber}${a.name ? ` - ${a.name}` : ""}` },
-  cows: { path: "/livestock/animals", params: { status: "active", sex: "female" }, label: (a) => `${a.tagNumber}${a.name ? ` - ${a.name}` : ""}` },
-  bulls: { path: "/livestock/animals", params: { sex: "male" }, label: (a) => `${a.tagNumber}${a.name ? ` - ${a.name}` : ""}` },
+  animals: { path: "/livestock/animals", params: { status: "active" }, label: (a) => `${a.tagNumber}${a.name ? ` - ${a.name}` : ""}`, hint: (a, label) => label("animalTypes", a.animalType) },
+  // A dam: an active female past calfhood (a heifer too, calving for the first time).
+  cows: { path: "/livestock/animals", params: { status: "active", sex: "female" }, label: (a) => `${a.tagNumber}${a.name ? ` - ${a.name}` : ""}`, filter: (a) => a.animalType !== "calf" },
+  // A sire on the farm: a breeding bull, sold or dead ones too for the older calves.
+  bulls: { path: "/livestock/animals", params: { sex: "male", animalType: "breeding_bull" }, label: (a) => `${a.tagNumber}${a.name ? ` - ${a.name}` : ""}` },
+  // The feed formulations in use, for feed given from one.
+  feedFormulations: { path: "/livestock/feed-formulations", params: { isActive: "true" }, label: (f) => f.name, hint: (f, label) => label("herdGroups", f.herdGroup) },
 
   milkSuppliers: { path: "/mva/milk-suppliers", params: { status: "active" }, label: (s) => `${s.supplierNumber} - ${fullName(s)}` },
   products: { path: "/sales/products", params: { isActive: "true" }, label: (p) => `${p.name} (${p.unit})` },

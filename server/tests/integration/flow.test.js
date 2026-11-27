@@ -274,56 +274,139 @@ if (!url) {
   });
 
   let rawMilkId; let freshId; let malaId; let yoghurtId;
-  test("livestock: dairies, calvings and twins, vaccines and diseases from lists, milk in litres, transfer to MVA", async () => {
-    // Every female belongs to a dairy; a male is not kept in a dairy, whatever is sent.
-    await call("livestock", "POST", "/livestock/animals", { tagNumber: "X", sex: "female" }, { expect: 400 });
-    const cow = await call("livestock", "POST", "/livestock/animals", { tagNumber: "KE-001", name: "Daisy", sex: "female", breed: "Friesian", dairy: "dairy_a" });
-    const bull = await call("livestock", "POST", "/livestock/animals", { tagNumber: "KE-B1", sex: "male", dairy: "dairy_a" });
+  const daysFrom = (days) => new Date(Date.parse(today) + days * 86400000).toISOString().slice(0, 10);
+  const animals = {};
+  test("livestock: animal types, dairies, calvings and twins, natural mating or AI, drying off", async () => {
+    const add = (body, options) => call("livestock", "POST", "/livestock/animals", body, options);
+    const change = (id, body, options) => call("livestock", "PUT", `/livestock/animals/${id}`, body, options);
+    // Every animal has a type that fits its sex; a female belongs to a dairy; a male is not kept in a dairy, whatever is sent.
+    await add({ tagNumber: "X", sex: "female", animalType: "heifer" }, { expect: 400 });
+    await add({ tagNumber: "X", sex: "female", dairy: "dairy_a" }, { expect: 400 });
+    await add({ tagNumber: "X", sex: "female", dairy: "dairy_a", animalType: "steer" }, { expect: 400 });
+    const cow = await add({ tagNumber: "KE-001", name: "Daisy", sex: "female", animalType: "dry", breed: "Friesian", dairy: "dairy_a" });
+    const bull = await add({ tagNumber: "KE-B1", sex: "male", animalType: "breeding_bull", dairy: "dairy_a" });
     assert.equal(bull.dairy, null);
-    const cCow = await call("livestock", "POST", "/livestock/animals", { tagNumber: "KE-C1", sex: "female", dairy: "dairy_c" });
-    // Made male, an animal leaves its dairy; made female again, she needs one.
-    const steer = await call("livestock", "POST", "/livestock/animals", { tagNumber: "KE-S1", sex: "male" });
-    await call("livestock", "PUT", `/livestock/animals/${steer.id}`, { sex: "female" }, { expect: 400 });
-    assert.equal((await call("livestock", "PUT", `/livestock/animals/${steer.id}`, { sex: "female", dairy: "dairy_c" })).dairy, "dairy_c");
-    assert.equal((await call("livestock", "PUT", `/livestock/animals/${steer.id}`, { sex: "male" })).dairy, null);
+    const cCow = await add({ tagNumber: "KE-C1", sex: "female", animalType: "heifer", dairy: "dairy_c" });
+    // Made female, an animal needs a dairy and a female's type; made male again, it leaves its dairy.
+    const steer = await add({ tagNumber: "KE-S1", sex: "male", animalType: "steer" });
+    await change(steer.id, { sex: "female", dairy: "dairy_c" }, { expect: 400 });
+    await change(steer.id, { sex: "female", animalType: "heifer" }, { expect: 400 });
+    assert.equal((await change(steer.id, { sex: "female", dairy: "dairy_c", animalType: "heifer" })).dairy, "dairy_c");
+    const male = await change(steer.id, { sex: "male", animalType: "steer" });
+    assert.deepEqual([male.dairy, male.animalType], [null, "steer"]);
+    assert.deepEqual((await call("livestock", "GET", "/livestock/animals?animalType=steer")).map((a) => a.tagNumber), ["KE-S1"]);
     await call("root", "DELETE", `/livestock/animals/${steer.id}`);
-    await call("livestock", "POST", "/livestock/animals", { tagNumber: "X", sex: "female", dairy: "dairy_a", damId: bull.id }, { expect: 400 });
-    const { calf } = await call("livestock", "POST", "/livestock/calvings", { damId: cow.id, sireId: bull.id, calvingDate: today, calfTagNumber: "KE-002", calfSex: "female" });
-    assert.deepEqual([calf.damId, calf.dairy], [cow.id, "dairy_a"]);
-    assert.equal((await call("livestock", "GET", `/livestock/animals/${cow.id}`)).lactationCount, 1);
+    await add({ tagNumber: "X", sex: "female", animalType: "heifer", dairy: "dairy_a", damId: bull.id }, { expect: 400 });
 
-    // Twins: both calves join the register on the one calving; the heifer calf in her mother's dairy, the bull calf in none.
-    const twins = { damId: cCow.id, sireDetails: "AI 123", calvingDate: today, calfTagNumber: "KE-C2", calfSex: "male", twins: true };
-    await call("livestock", "POST", "/livestock/calvings", twins, { expect: 400 });
-    await call("livestock", "POST", "/livestock/calvings", { ...twins, twinTagNumber: "ke-c2", twinSex: "female" }, { expect: 400 });
-    await call("livestock", "POST", "/livestock/calvings", { ...twins, twinTagNumber: "ke-001", twinSex: "female" }, { expect: 409 });
-    const born = await call("livestock", "POST", "/livestock/calvings", { ...twins, twinTagNumber: "KE-C3", twinSex: "female" });
-    assert.deepEqual([born.calf.dairy, born.twin.dairy, born.twin.damId, born.twin.sireDetails, born.lactation.twinCalfId], [null, "dairy_c", cCow.id, "AI 123", born.twin.id]);
+    // Bred by natural mating with a bull on the farm, or by AI with the AI bull in the sire details.
+    // A calving makes the dam a lactating cow, and the calf a calf.
+    const calving = (body, options) => call("livestock", "POST", "/livestock/calvings", { calvingDate: today, ...body }, options);
+    await calving({ damId: cow.id, breedingMethod: "ai", sireId: bull.id, calfTagNumber: "KE-002", calfSex: "female" }, { expect: 400 });
+    const { calf } = await calving({ damId: cow.id, breedingMethod: "natural", sireId: bull.id, calfTagNumber: "KE-002", calfSex: "female" });
+    assert.deepEqual([calf.damId, calf.dairy, calf.animalType, calf.breedingMethod], [cow.id, "dairy_a", "calf", "natural"]);
+    const dam = await call("livestock", "GET", `/livestock/animals/${cow.id}`);
+    assert.deepEqual([dam.lactationCount, dam.animalType], [1, "lactating"]);
+    await change(calf.id, { breedingMethod: "ai" }, { expect: 400 });
+
+    // Twins: both calves join the register on the one calving; the heifer calf in her dam's dairy, the bull calf in none.
+    const twins = { damId: cCow.id, breedingMethod: "ai", sireDetails: "AI 123", calfTagNumber: "KE-C2", calfSex: "male", twins: true };
+    await calving(twins, { expect: 400 });
+    await calving({ ...twins, twinTagNumber: "ke-c2", twinSex: "female" }, { expect: 400 });
+    await calving({ ...twins, twinTagNumber: "ke-001", twinSex: "female" }, { expect: 409 });
+    const born = await calving({ ...twins, twinTagNumber: "KE-C3", twinSex: "female" });
+    assert.deepEqual([born.calf.dairy, born.twin.dairy, born.twin.damId, born.twin.sireDetails, born.twin.breedingMethod, born.lactation.twinCalfId], [null, "dairy_c", cCow.id, "AI 123", "ai", born.twin.id]);
     const [twinCalving] = await call("livestock", "GET", `/livestock/lactations?animalId=${cCow.id}`);
-    assert.deepEqual([twinCalving.calf.tagNumber, twinCalving.twinCalf.tagNumber, twinCalving.lactationNumber], ["KE-C2", "KE-C3", 1]);
+    assert.deepEqual(
+      [twinCalving.calf.tagNumber, twinCalving.twinCalf.tagNumber, twinCalving.lactationNumber, twinCalving.animal.animalType, twinCalving.calf.breedingMethod],
+      ["KE-C2", "KE-C3", 1, "lactating", "ai"],
+    );
     const single = (await call("livestock", "GET", `/livestock/lactations?animalId=${cow.id}`))[0];
-    assert.deepEqual([single.calf.tagNumber, single.twinCalf], ["KE-002", null]);
+    assert.deepEqual([single.calf.tagNumber, single.twinCalf, single.calf.sire.tagNumber], ["KE-002", null, "KE-B1"]);
 
-    // Vaccines: FMD, LSD, Blanthax.
+    // Dried off, a cow is a dry cow: this one calved 100 days ago and is dried off today.
+    const older = await add({ tagNumber: "KE-D1", sex: "female", animalType: "heifer", dairy: "dairy_a", dateOfBirth: daysFrom(-1200) });
+    const earlier = await calving({ damId: older.id, calvingDate: daysFrom(-100), calfTagNumber: "KE-D2", calfSex: "male" });
+    await call("livestock", "POST", `/livestock/lactations/${earlier.lactation.id}/dry-off`, { dryOffDate: today });
+    assert.equal((await call("livestock", "GET", `/livestock/animals/${older.id}`)).animalType, "dry");
+    Object.assign(animals, { cow, bull, cCow, calf });
+  });
+
+  test("livestock: vaccinations by type, dosage rate and next date; health records as in the book, by tag or for a group", async () => {
+    const { cow, cCow, calf } = animals;
+    const herdToday = (await call("livestock", "GET", "/livestock/animals?status=active")).length;
+    assert.equal(herdToday, 8);
     const meta = await call("livestock", "GET", "/meta");
-    assert.deepEqual(meta.vaccines.map((v) => v.label), ["FMD", "LSD", "Blanthax"]);
-    await call("livestock", "POST", "/livestock/vaccinations", { animalId: cow.id, vaccine: "Rabies", date: today }, { expect: 400 });
-    await call("livestock", "POST", "/livestock/vaccinations", { animalId: cow.id, vaccine: "fmd", date: today });
+    assert.deepEqual(meta.vaccines.map((v) => v.label), ["FMD", "LSD", "Blanthax", "Other"]);
+    assert.deepEqual(meta.vaccineIntervals, { fmd: 6, lsd: 12, blanthax: 12 });
+    assert.deepEqual(meta.animalTypesBySex, { female: ["calf", "heifer", "lactating", "dry"], male: ["calf", "steer", "breeding_bull"] });
+    assert.deepEqual(meta.herdGroups.map((g) => g.label), ["Whole herd", "Cows in milk", "All herd except cows in milk", "Calves", "Heifers", "Dry cows", "Steers", "Breeding bulls"]);
 
-    // Diseases from the list (Other is written in the details); checks say what was done.
-    assert.deepEqual(meta.diseases.map((d) => d.label), ["ECF", "Trypanosomiasis", "Mastitis", "Anaplasmosis", "Pneumonia", "Ephemeral fever", "Foot rot", "Injuries", "Retained afterbirth", "Abortions", "Pink eye", "Abscess", "Prolapse", "Other"]);
-    await call("livestock", "POST", "/livestock/health-records", { recordType: "disease", date: today, animalId: cow.id }, { expect: 400 });
-    await call("livestock", "POST", "/livestock/health-records", { recordType: "disease", date: today, animalId: cow.id, disease: "flu" }, { expect: 400 });
-    await call("livestock", "POST", "/livestock/health-records", { recordType: "disease", date: today, animalId: cow.id, disease: "other" }, { expect: 400 });
-    await call("livestock", "POST", "/livestock/health-records", { recordType: "treatment", date: today, animalId: cow.id }, { expect: 400 });
-    const mastitis = await call("livestock", "POST", "/livestock/health-records", { recordType: "disease", date: today, animalId: cow.id, disease: "mastitis", treatment: "Intramammary tubes", cost: 800 });
-    assert.deepEqual([mastitis.disease, mastitis.condition, mastitis.outcome], ["mastitis", null, "under_treatment"]);
-    await call("livestock", "POST", "/livestock/health-records", { recordType: "herd_check", date: today }, { expect: 400 });
-    const herdCheck = await call("livestock", "POST", "/livestock/health-records", { recordType: "herd_check", date: today, condition: "Routine check", disease: "ecf" });
-    assert.equal(herdCheck.disease, null);
+    // A vaccination names its type, the dosage rate and the next vaccination date.
+    const vaccinate = (body, options) => call("livestock", "POST", "/livestock/vaccinations", { vaccine: "fmd", date: today, dose: "2 ml per animal", nextDueDate: daysFrom(150), ...body }, options);
+    await vaccinate({ animalIds: [cow.id], vaccine: "Rabies" }, { expect: 400 });
+    await vaccinate({ animalIds: [cow.id], dose: "" }, { expect: 400 });
+    await vaccinate({ animalIds: [cow.id], nextDueDate: "" }, { expect: 400 });
+    await vaccinate({ animalIds: [cow.id], nextDueDate: today }, { expect: 400 });
+    // For animals chosen by tag (at least one, each in the register) or a group.
+    await vaccinate({}, { expect: 400 });
+    await vaccinate({ animalIds: cow.id }, { expect: 400 });
+    await vaccinate({ animalIds: ["not-an-animal"] }, { expect: 400 });
+    await vaccinate({ herdGroup: "steers" }, { expect: 400 });
+    // "Other" is named; it need not be given again.
+    await vaccinate({ vaccine: "other", animalIds: [cow.id], nextDueDate: "" }, { expect: 400 });
+    const rabies = await vaccinate({ vaccine: "other", vaccineName: "Rabies", animalIds: [cow.id, cCow.id, cow.id], nextDueDate: "" });
+    assert.deepEqual([rabies.vaccineName, rabies.nextDueDate, rabies._count.animals, rabies.animals.map((l) => l.animal.tagNumber).sort()], ["Rabies", null, 2, ["KE-001", "KE-C1"]]);
+
+    // Due: an FMD given long ago is overdue, until a later FMD includes the animal.
+    await vaccinate({ animalIds: [cow.id], date: daysFrom(-200), nextDueDate: daysFrom(-18) });
+    const overdue = await call("livestock", "GET", "/livestock/vaccinations-due");
+    assert.deepEqual(overdue.map((v) => [v.vaccine, v.animalsDue, v.animals.map((l) => l.animal.tagNumber)]), [["fmd", 1, ["KE-001"]]]);
+    // The whole herd: every animal in the herd that day is linked to it, counted rather than listed.
+    const fmd = await vaccinate({ herdGroup: "whole_herd", notes: "Fotivax" });
+    assert.deepEqual([fmd.herdGroup, fmd._count.animals, fmd.animals.length], ["whole_herd", herdToday, 0]);
+    assert.deepEqual(await call("livestock", "GET", "/livestock/vaccinations-due"), []);
+    assert.deepEqual((await call("livestock", "GET", "/livestock/vaccinations-due?days=180")).map((v) => [v.vaccine, v.herdGroup, v.animalsDue]), [["fmd", "whole_herd", herdToday]]);
+    // Changed as on the form (the group kept, no animals chosen), it keeps its animals.
+    assert.equal((await call("livestock", "PUT", `/livestock/vaccinations/${fmd.id}`, { herdGroup: "whole_herd", animalIds: [], notes: "Fotivax, batch 7" }))._count.animals, herdToday);
+    // The cows in milk; a vaccine on the list has no name of its own.
+    const lsd = await vaccinate({ herdGroup: "in_milk", vaccine: "lsd", vaccineName: "Lumpivax", nextDueDate: daysFrom(365) });
+    assert.deepEqual([lsd._count.animals, lsd.vaccineName], [2, null]);
+    // A tag finds the vaccinations an animal had, its group's too.
+    assert.deepEqual((await call("livestock", "GET", "/livestock/vaccinations?search=ke-c1")).map((v) => v.vaccine).sort(), ["fmd", "lsd", "other"]);
+
+    // Health, as in the book: the date, the cows by tag or a group, the DX, the treatment, remarks.
+    assert.deepEqual(meta.diseases.map((d) => d.label), ["ECF", "Trypanosomiasis", "Mastitis", "Anaplasmosis", "Heartwater", "Pneumonia", "BEF (ephemeral fever)", "Foot rot", "Injury", "Retained afterbirth", "Abortion", "Pink eye", "Abscess", "Prolapse", "Worm infestation", "Other"]);
+    const record = (body, options) => call("livestock", "POST", "/livestock/health-records", { recordType: "disease", date: today, ...body }, options);
+    await record({ animalIds: [cow.id] }, { expect: 400 });
+    await record({ animalIds: [cow.id], disease: "flu" }, { expect: 400 });
+    await record({ animalIds: [cow.id], disease: "other" }, { expect: 400 });
+    await record({ animalIds: [cow.id], recordType: "treatment" }, { expect: 400 });
+    await record({ disease: "mastitis" }, { expect: 400 });
+    const mastitis = await record({ animalIds: [cow.id], disease: "mastitis", treatment: "Penstrep 20 ml", notes: "Close monitor", cost: 800 });
+    assert.deepEqual([mastitis.disease, mastitis.condition, mastitis.outcome, mastitis.notes, mastitis._count.animals], ["mastitis", null, "under_treatment", "Close monitor", 1]);
+    // Several cows on one line; changing the cows replaces them, and leaving them out keeps them.
+    const tryps = await record({ animalIds: [cow.id, cCow.id, calf.id], disease: "trypanosomiasis", treatment: "Veriben 8k" });
+    assert.deepEqual(tryps.animals.map((l) => l.animal.tagNumber).sort(), ["KE-001", "KE-002", "KE-C1"]);
+    assert.equal((await call("livestock", "PUT", `/livestock/health-records/${tryps.id}`, { animalIds: [cow.id, cCow.id] }))._count.animals, 2);
+    assert.equal((await call("livestock", "PUT", `/livestock/health-records/${tryps.id}`, { notes: "Recovering" }))._count.animals, 2);
+    // All the herd except the cows in milk, dewormed: a DX may be named, and what was given is enough.
+    await record({ recordType: "deworming", herdGroup: "not_in_milk" }, { expect: 400 });
+    const dewormed = await record({ recordType: "deworming", herdGroup: "not_in_milk", disease: "worm_infestation", treatment: "Valbazen", outcome: "not_applicable" });
+    assert.equal(dewormed._count.animals, herdToday - 2);
+    await record({ recordType: "herd_check", herdGroup: "whole_herd" }, { expect: 400 });
+    await record({ recordType: "herd_check", herdGroup: "whole_herd", condition: "Routine check", outcome: "not_applicable" });
     assert.ok((await call("livestock", "GET", "/livestock/health-records?disease=mastitis")).every((h) => h.disease === "mastitis"));
+    // An animal's records, by its tag or its id: its own and its group's.
+    assert.deepEqual((await call("livestock", "GET", "/livestock/health-records?search=KE-002")).map((h) => h.recordType).sort(), ["deworming", "herd_check"]);
+    assert.deepEqual((await call("livestock", "GET", `/livestock/health-records?animalId=${cow.id}`)).map((h) => h.disease || "").sort(), ["", "mastitis", "trypanosomiasis"]);
+    // An animal with records cannot be deleted.
+    await call("root", "DELETE", `/livestock/animals/${calf.id}`, null, { expect: 409 });
+  });
 
+  test("livestock: milk in litres, transfer to MVA, animals joining and leaving the herd", async () => {
+    const { cow, bull, cCow, calf } = animals;
     // Dairy A milks in the morning and evening, Dairy C also at midday; milk is measured in litres.
+    const meta = await call("livestock", "GET", "/meta");
     assert.deepEqual(meta.dairySessions, { dairy_a: ["morning", "evening"], dairy_c: ["morning", "midday", "evening"] });
     await call("livestock", "POST", "/livestock/milk-records", { date: today, dairy: "dairy_a", session: "midday", records: [{ animalId: cow.id, litres: 5 }] }, { expect: 400 });
     await call("livestock", "POST", "/livestock/milk-records", { date: today, session: "morning", records: [{ animalId: cow.id, litres: 5 }] }, { expect: 400 });
@@ -368,35 +451,108 @@ if (!url) {
     assert.ok(soldNow.exitDate);
     assert.equal((await call("livestock", "PUT", `/livestock/animals/${bull.id}`, { status: "active" })).exitDate, null);
     await call("livestock", "PUT", `/livestock/animals/${calf.id}`, { status: "dead", exitDate: "2020-01-01" }, { expect: 400 });
-    const bought = await call("livestock", "POST", "/livestock/animals", { tagNumber: "KE-H1", sex: "female", dairy: "dairy_c", source: "purchased", dateOfBirth: "2024-06-01", acquiredDate: today });
+    const bought = await call("livestock", "POST", "/livestock/animals", { tagNumber: "KE-H1", sex: "female", animalType: "heifer", dairy: "dairy_c", source: "purchased", dateOfBirth: "2024-06-01", acquiredDate: today });
     assert.equal(bought.acquiredDate.slice(0, 10), today);
     assert.equal((await call("livestock", "PUT", `/livestock/animals/${bought.id}`, { source: "born_on_farm" })).acquiredDate, null);
     await call("livestock", "PUT", `/livestock/animals/${bought.id}`, { source: "purchased", acquiredDate: today });
     await call("livestock", "PUT", `/livestock/animals/${bull.id}`, { status: "sold", exitDate: today });
     assert.ok((await call("livestock", "GET", "/livestock/animals?dairy=dairy_c")).every((a) => a.dairy === "dairy_c"));
+    // A sold animal is no longer due for its vaccination.
+    assert.deepEqual((await call("livestock", "GET", "/livestock/vaccinations-due?days=180")).map((v) => [v.herdGroup, v.animalsDue]), [["whole_herd", 7]]);
   });
 
-  test("Livestock report: the herd, milk, calvings, vaccinations and health, each alone or all together", async () => {
+  test("livestock: feed formulations by ingredient, feed given to a group, and the herd today", async () => {
+    const meta = await call("livestock", "GET", "/meta");
+    assert.deepEqual(meta.feeds.map((f) => f.label), ["Own formulation", "Napier grass", "Hay", "Silage", "Maize stover", "Dairy meal", "Calf pellets", "Mineral salt / premix", "Other"]);
+    assert.deepEqual(meta.feedUnits.map((u) => u.value), ["kg", "bales", "litres"]);
+
+    // A formulation: a batch's ingredients in kg, each once and more than zero, for a group.
+    const formulate = (body, options) => call("livestock", "POST", "/livestock/feed-formulations", { name: "Lactating cow meal", herdGroup: "in_milk", ...body }, options);
+    const mix = [["Maize germ", 70], ["Wheat bran", 50], ["Cotton seed cake", 40], ["Sunflower cake", 30], ["Dairy premix", 6], ["Salt", 4]].map(([ingredient, quantity]) => ({ ingredient, quantity }));
+    await formulate({}, { expect: 400 });
+    await formulate({ ingredients: [...mix, { ingredient: "maize GERM", quantity: 5 }] }, { expect: 400 });
+    await formulate({ ingredients: [{ ingredient: "Salt", quantity: 0 }] }, { expect: 400 });
+    await formulate({ ingredients: mix, herdGroup: "" }, { expect: 400 });
+    const meal = await formulate({ ingredients: mix, feedingRate: "1 kg per 2 litres of milk" });
+    assert.deepEqual([meal.ingredients.map((i) => [i.ingredient, Number(i.quantity)]), meal.isActive, meal._count.feedings], [mix.map((i) => [i.ingredient, i.quantity]), true, 0]);
+    await formulate({ name: "LACTATING cow meal", ingredients: mix }, { expect: 409 });
+    // Before any feed is given from it, its mix can change; a formulation never given can be deleted (by a head).
+    const changedMix = await call("livestock", "PUT", `/livestock/feed-formulations/${meal.id}`, { ingredients: [...mix.slice(0, 5), { ingredient: "Salt", quantity: 5 }] });
+    assert.equal(Number(changedMix.ingredients[5].quantity), 5);
+    await call("livestock", "PUT", `/livestock/feed-formulations/${meal.id}`, { ingredients: mix });
+    const starter = await formulate({ name: "Calf starter", herdGroup: "calves", ingredients: [{ ingredient: "Maize germ", quantity: 10 }] });
+    await call("livestock", "DELETE", `/livestock/feed-formulations/${starter.id}`, null, { expect: 403 });
+    await call("root", "DELETE", `/livestock/feed-formulations/${starter.id}`);
+
+    // Feed given: a formulation in kg; a feed on the list; "Other" by name. The animals fed are the group's
+    // animals (in the dairy) that day, unless entered.
+    const give = (body, options) => call("livestock", "POST", "/livestock/feedings", { date: today, quantity: 20, ...body }, options);
+    await give({ herdGroup: "in_milk", feed: "formulation" }, { expect: 400 });
+    await give({ herdGroup: "in_milk", feed: "formulation", formulationId: meal.id, unit: "bales" }, { expect: 400 });
+    await give({ herdGroup: "in_milk", feed: "formulation", formulationId: meal.id, quantity: 0 }, { expect: 400 });
+    await give({ herdGroup: "steers", feed: "napier" }, { expect: 400 });
+    await give({ herdGroup: "whole_herd", feed: "other" }, { expect: 400 });
+    const meal20 = await give({ dairy: "dairy_a", herdGroup: "in_milk", feed: "formulation", formulationId: meal.id, feedName: "ignored" });
+    assert.deepEqual([meal20.unit, meal20.animals, meal20.feedName, meal20.formulation.name], ["kg", 1, null, "Lactating cow meal"]);
+    const herd = (await call("livestock", "GET", "/livestock/animals?status=active")).length;
+    const napier = await give({ herdGroup: "whole_herd", feed: "napier", quantity: 300 });
+    assert.deepEqual([napier.unit, napier.animals], ["kg", herd]);
+    const hay = await give({ dairy: "dairy_c", herdGroup: "heifers", feed: "hay", quantity: 4, unit: "bales", animals: 3 });
+    assert.equal(hay.animals, 3);
+    // Cleared, the animals fed are counted again from the group; entered, they are kept.
+    assert.equal((await call("livestock", "PUT", `/livestock/feedings/${hay.id}`, { herdGroup: "heifers", dairy: "dairy_c", animals: null })).animals, 1);
+    await call("livestock", "PUT", `/livestock/feedings/${hay.id}`, { animals: 3 });
+    const molasses = await give({ herdGroup: "calves", feed: "other", feedName: "Molasses", quantity: 5, unit: "litres" });
+    assert.deepEqual([molasses.animals, molasses.feedName], [4, "Molasses"]);
+    assert.deepEqual((await call("livestock", "GET", "/livestock/feedings?search=lactating")).map((f) => f.id), [meal20.id]);
+    assert.deepEqual((await call("livestock", "GET", "/livestock/feedings?feed=hay")).map((f) => f.id), [hay.id]);
+
+    // Given from, the mix stays as it was given and the formulation cannot be deleted; it can be put out of use.
+    await call("livestock", "PUT", `/livestock/feed-formulations/${meal.id}`, { ingredients: mix.slice(1) }, { expect: 409 });
+    const kept = await call("livestock", "PUT", `/livestock/feed-formulations/${meal.id}`, { feedingRate: "1 kg per 2 litres of milk", ingredients: mix });
+    assert.equal(kept._count.feedings, 1);
+    await call("root", "DELETE", `/livestock/feed-formulations/${meal.id}`, null, { expect: 409 });
+    const resting = await formulate({ name: "Old mix", ingredients: mix, isActive: false });
+    await give({ herdGroup: "in_milk", feed: "formulation", formulationId: resting.id }, { expect: 400 });
+    await call("root", "DELETE", `/livestock/feed-formulations/${resting.id}`);
+
+    // The herd today, for the dashboard: each type, the animals under treatment, today's feed by feed.
+    const summary = await call("livestock", "GET", "/livestock/herd-summary");
+    assert.deepEqual(summary.types, { lactating: 2, dry: 1, heifer: 1, calf: 4 });
+    assert.deepEqual([summary.total, summary.underTreatment], [herd, 2]);
+    assert.deepEqual(summary.feedToday.map((f) => [f.feed, f.quantity, f.unit]), [["Napier grass", 300, "kg"], ["Lactating cow meal", 20, "kg"], ["Molasses", 5, "litres"], ["Hay", 4, "bales"]]);
+    await call("sales", "GET", "/livestock/herd-summary", null, { expect: 403 });
+    await call("sales", "GET", "/livestock/feedings", null, { expect: 403 });
+  });
+
+  test("Livestock report: the herd by type, milk, calvings, vaccinations and health, each alone or all together", async () => {
     const day = `period=day&date=${today}`;
     const part = async (name, period = day) => (await call("livestock", "GET", `/reports/department?department=livestock${name ? `&part=${name}` : ""}&${period}`)).reports[0];
     const values = (report) => report.summary.map((s) => [s.label, s.value]);
+    const types = ["lactating", "dry", "heifer", "calf", "steer", "breeding_bull", "total"];
 
-    // The herd at the end of the day, by dairy and class, and what joined or left it.
+    // The herd at the end of the day, by dairy and type, and what joined or left it.
     const herd = await part("herd");
     assert.ok(herd.heading.startsWith("Livestock: Herd report - "), herd.heading);
     assert.deepEqual(herd.sections.map((s) => s.title.replace(/ at .+/, " at")), ["Herd at", "Herd register", "Joined and left the herd"]);
-    assert.deepEqual(herd.sections[0].columns.map((c) => c.label), ["Dairy", "Milking cows", "Dry cows", "Heifers", "Female calves", "Bulls", "Male calves", "Total"]);
-    assert.deepEqual(herd.sections[0].rows.map((r) => [r.dairy, r.milking, r.dry, r.heifer, r.femaleCalf, r.bull, r.maleCalf, r.total]), [["Dairy A", 1, 0, 0, 1, 0, 0, 2], ["Dairy C", 1, 0, 1, 1, 0, 0, 3], ["Not in a dairy", 0, 0, 0, 0, 0, 1, 1]]);
-    assert.deepEqual(values(herd), [["Animals in the herd", 6], ["Milking cows", 2], ["Dry cows", 0], ["Joined the herd", 4], ["Left the herd", 1]]);
+    assert.deepEqual(herd.sections[0].columns.map((c) => c.label), ["Dairy", "Lactating cows", "Dry cows", "Heifers", "Calves", "Steers", "Breeding bulls", "Total"]);
+    assert.deepEqual(herd.sections[0].rows.map((r) => [r.dairy, ...types.map((t) => r[t])]), [["Dairy A", 1, 1, 0, 1, 0, 0, 3], ["Dairy C", 1, 0, 1, 1, 0, 0, 3], ["Not in a dairy", 0, 0, 0, 2, 0, 0, 2]]);
+    assert.deepEqual(values(herd), [["Animals in the herd", 8], ["Lactating cows", 2], ["Dry cows", 1], ["Joined the herd", 4], ["Left the herd", 1]]);
+    assert.deepEqual(herd.sections[1].columns.map((c) => c.label), ["Tag", "Name", "Dairy", "Type", "Breed", "DOB", "Age", "Dam", "Sire", "Breeding", "Calvings"]);
     const register = herd.sections[1].rows;
-    assert.deepEqual(register.map((r) => [r.tag, r.dairy]), [["KE-001", "Dairy A"], ["KE-002", "Dairy A"], ["KE-C1", "Dairy C"], ["KE-C3", "Dairy C"], ["KE-H1", "Dairy C"], ["KE-C2", ""]]);
-    assert.deepEqual(["cls", "mother", "father", "calvings"].map((k) => register.find((r) => r.tag === "KE-002")[k]), ["Female calf", "KE-001 Daisy", "KE-B1", 0]);
-    assert.match(register.find((r) => r.tag === "KE-H1").age, /^\d+ yr( \d+ mo)?$/);
+    assert.deepEqual(register.map((r) => [r.tag, r.dairy]), [["KE-001", "Dairy A"], ["KE-002", "Dairy A"], ["KE-D1", "Dairy A"], ["KE-C1", "Dairy C"], ["KE-C3", "Dairy C"], ["KE-H1", "Dairy C"], ["KE-C2", ""], ["KE-D2", ""]]);
+    const row = (tag) => register.find((r) => r.tag === tag);
+    assert.deepEqual(["type", "dam", "sire", "breeding", "calvings"].map((k) => row("KE-002")[k]), ["Calf", "KE-001 Daisy", "KE-B1", "Natural mating", 0]);
+    assert.deepEqual(["type", "sire", "breeding"].map((k) => row("KE-C3")[k]), ["Calf", "AI 123", "AI"]);
+    assert.deepEqual(["type", "calvings"].map((k) => row("KE-D1")[k]), ["Dry cow", 1]);
+    assert.match(row("KE-H1").age, /^\d+ yr( \d+ mo)?$/);
     assert.deepEqual(herd.sections[2].rows.map((r) => [r.change, r.tag]).sort(), [["Born", "KE-002"], ["Born", "KE-C2"], ["Born", "KE-C3"], ["Bought", "KE-H1"], ["Sold", "KE-B1"]]);
-    // The day before, the bull was still here and neither the calves nor the heifer had arrived.
-    const yesterday = new Date(Date.parse(today) - 86400000).toISOString().slice(0, 10);
-    const before = values(await part("herd", `period=day&date=${yesterday}`));
-    assert.deepEqual([before[0], before[3], before[4]], [["Animals in the herd", 3], ["Joined the herd", 0], ["Left the herd", 0]]);
+    // The day before, worked back from the records: the bull was still here, the cows that calved today were heifers,
+    // the cow dried off today was in milk, and neither today's calves nor the bought heifer had arrived.
+    const yesterday = await part("herd", `period=day&date=${daysFrom(-1)}`);
+    assert.deepEqual(yesterday.sections[0].rows.map((r) => [r.dairy, ...types.map((t) => r[t])]), [["Dairy A", 1, 0, 1, 0, 0, 0, 2], ["Dairy C", 0, 0, 1, 0, 0, 0, 1], ["Not in a dairy", 0, 0, 0, 1, 0, 1, 2]]);
+    const before = values(yesterday);
+    assert.deepEqual([before[0], before[1], before[3], before[4]], [["Animals in the herd", 5], ["Lactating cows", 1], ["Joined the herd", 0], ["Left the herd", 0]]);
 
     // Milk, in litres, by dairy and its milkings.
     const milk = await part("milk");
@@ -406,29 +562,51 @@ if (!url) {
     assert.deepEqual(values(milk), [["Milk recorded (litres)", 58.5], ["Dairy A (litres)", 52.5], ["Dairy C (litres)", 6], ["Sent to MVA (litres)", 50], ["Not yet sent (litres)", 8.5]]);
     assert.ok((await part("milk", `period=week&date=${today}`)).sections.some((s) => s.title === "Milk (litres) by day"));
 
-    // Calvings, with the twins.
+    // Calvings, with the twins, the dam, the sire and how the calves were bred.
     const calvings = await part("calvings");
     assert.deepEqual(values(calvings), [["Calvings", 2], ["Calves born", 3], ["Twin births", 1]]);
+    assert.deepEqual(calvings.sections[0].columns.map((c) => c.label), ["Date", "Dam", "Dairy", "Lactation no.", "Calf", "Twin", "Breeding", "Sire"]);
     const twinRow = calvings.sections[0].rows.find((r) => r.twin);
-    assert.deepEqual([twinRow.dam, twinRow.dairy, twinRow.calf, twinRow.twin, twinRow.sire], ["KE-C1", "Dairy C", "KE-C2 (Male)", "KE-C3 (Female)", "AI 123"]);
+    assert.deepEqual([twinRow.dam, twinRow.dairy, twinRow.calf, twinRow.twin, twinRow.breeding, twinRow.sire], ["KE-C1", "Dairy C", "KE-C2 (Male)", "KE-C3 (Female)", "AI", "AI 123"]);
 
-    // Vaccinations by vaccine (each one listed up to two months; totals for longer).
+    // Vaccinations by type, counting each animal (each one listed up to two months; totals for longer).
     const vaccinations = await part("vaccinations");
-    assert.deepEqual(vaccinations.sections[0].rows.map((r) => [r.vaccine, r.given]), [["FMD", 1], ["LSD", 0], ["Blanthax", 0]]);
-    assert.equal(vaccinations.sections[1].rows[0].vaccine, "FMD");
-    assert.deepEqual((await part("vaccinations", `period=year&date=${today}`)).sections.map((s) => s.title), ["Vaccinations by vaccine"]);
+    assert.deepEqual(vaccinations.sections.map((s) => s.title), ["Vaccinations by type", "Vaccinations"]);
+    assert.deepEqual(vaccinations.sections[0].rows.map((r) => [r.vaccine, r.given, r.animals]), [["FMD", 8, 8], ["LSD", 2, 2], ["Blanthax", 0, 0], ["Rabies", 2, 2]]);
+    assert.deepEqual(values(vaccinations), [["Vaccinations given", 12], ["Animals vaccinated", 8]]);
+    assert.deepEqual(vaccinations.sections[1].columns.map((c) => c.label), ["Date", "Cow name / tag", "Vaccination type", "Dosage rate", "Given by", "Next vaccination date"]);
+    assert.deepEqual(vaccinations.sections[1].rows.map((r) => [r.animals, r.vaccine, r.dose]), [["KE-001, KE-C1", "Rabies", "2 ml per animal"], ["Whole herd (8 animals)", "FMD", "2 ml per animal"], ["Cows in milk (2 animals)", "LSD", "2 ml per animal"]]);
+    assert.deepEqual((await part("vaccinations", `period=year&date=${today}`)).sections.map((s) => s.title), ["Vaccinations by type"]);
 
-    // Health: cases by disease, and every record.
+    // Health: the animals treated for each DX, and every record as in the health book.
     const health = await part("health");
-    assert.deepEqual(health.sections[0].rows.map((r) => [r.disease, r.cases, r.treating, r.recovered, r.cost]), [["Mastitis", 1, 1, 0, 800]]);
-    assert.deepEqual(values(health), [["Health records", 2], ["Disease cases", 1], ["Treatment cost", 800]]);
-    assert.deepEqual(health.sections[1].rows.map((r) => [r.disease, r.details]).sort(), [["", "Routine check"], ["Mastitis", ""]]);
+    assert.deepEqual(health.sections[0].rows.map((r) => [r.disease, r.animals, r.treating, r.recovered, r.cost]), [["Trypanosomiasis", 2, 2, 0, 0], ["Mastitis", 1, 1, 0, 800], ["Worm infestation", 6, 0, 0, 0]]);
+    assert.deepEqual(values(health), [["Health records", 4], ["Disease cases", 3], ["Treatment cost", 800]]);
+    assert.deepEqual(health.sections[1].columns.map((c) => c.label), ["Date", "Cow name / tag", "DX", "Treatment", "Remarks", "Outcome", "Cost"]);
+    assert.deepEqual(health.sections[1].rows.map((r) => [r.animals, r.dx, r.treatment, r.remarks]), [
+      ["KE-001 Daisy", "Mastitis", "Penstrep 20 ml", "Close monitor"],
+      ["KE-001, KE-C1", "Trypanosomiasis", "Veriben 8k", "Recovering"],
+      ["All herd except cows in milk (6 animals)", "Deworming: Worm infestation", "Valbazen", ""],
+      ["Whole herd (8 animals)", "Herd health check: Routine check", "", ""],
+    ]);
+
+    // Feeds: what was given, by feed and per animal fed; each record; the ingredients the formulations used, and each formulation.
+    const feeds = await part("feeds");
+    assert.deepEqual(values(feeds), [["Feed given (kg)", 320]]);
+    assert.deepEqual(feeds.sections.map((s) => s.title), ["Feed given", "Feeding", "Ingredients used in the formulations given", "Feed formulation: Lactating cow meal (for cows in milk; 1 kg per 2 litres of milk)"]);
+    assert.deepEqual(feeds.sections[0].rows.map((r) => [r.feed, r.quantity, r.unit, r.times, r.perAnimal]), [["Hay", 4, "Bales", 1, 1.33], ["Lactating cow meal", 20, "Kg", 1, 20], ["Molasses", 5, "Litres", 1, 1.25], ["Napier grass", 300, "Kg", 1, 37.5]]);
+    assert.deepEqual(feeds.sections[1].rows.map((r) => [r.group, r.feed, r.animals]), [["Cows in milk, Dairy A", "Lactating cow meal", 1], ["Whole herd", "Napier grass", 8], ["Heifers, Dairy C", "Hay", 3], ["Calves", "Molasses", 4]]);
+    assert.deepEqual(feeds.sections[2].rows.map((r) => [r.ingredient, r.kg]), [["Maize germ", 7], ["Wheat bran", 5], ["Cotton seed cake", 4], ["Sunflower cake", 3], ["Dairy premix", 0.6], ["Salt", 0.4]]);
+    assert.deepEqual(feeds.sections[2].totals, { kg: 20 });
+    assert.deepEqual(feeds.sections[3].rows.map((r) => r.share), [35, 25, 20, 15, 3, 2]);
+    assert.deepEqual(feeds.sections[3].totals, { kg: 200, share: 100 });
+    assert.deepEqual((await part("feeds", `period=week&date=${today}`)).sections.map((s) => s.title).slice(0, 2), ["Feed given", "Feed given (kg) by day"]);
 
     // The full report carries every part.
     const full = await part("");
     assert.ok(full.heading.startsWith("Livestock report - "), full.heading);
-    assert.equal(full.sections.length, [herd, milk, calvings, vaccinations, health].reduce((n, r) => n + r.sections.length, 0));
-    assert.equal(full.summary.length, 18);
+    assert.equal(full.sections.length, [herd, milk, calvings, vaccinations, health, feeds].reduce((n, r) => n + r.sections.length, 0));
+    assert.equal(full.summary.length, 19);
     await call("livestock", "GET", `/reports/department?department=livestock&part=stock&${day}`, null, { expect: 400 });
   });
 
@@ -1236,7 +1414,7 @@ if (!url) {
 
     // Sales and MVA print their sheets one at a time too; the sidebar reads the list from /meta.
     const meta = await call("sales", "GET", "/meta");
-    assert.deepEqual(Object.fromEntries(Object.entries(meta.reportParts).map(([d, parts]) => [d, parts.map((p) => p.key)])), { mva: ["production", "output"], sales: ["vehicles", "store", "local"], stores: ["out", "received", "stock"], livestock: ["herd", "milk", "calvings", "vaccinations", "health"], accounts: ["raised", "approved", "declined", "departments", "dept-hr", "dept-livestock", "dept-mva", "dept-sales", "dept-stores", "dept-tea", "dept-sugarcane", "dept-coffee", "dept-accounts", "dept-dispensary", "dept-rentals"], crops: ["summary", "sugarcane", "tea", "coffee", "fodder"] });
+    assert.deepEqual(Object.fromEntries(Object.entries(meta.reportParts).map(([d, parts]) => [d, parts.map((p) => p.key)])), { mva: ["production", "output"], sales: ["vehicles", "store", "local"], stores: ["out", "received", "stock"], livestock: ["herd", "milk", "calvings", "vaccinations", "health", "feeds"], accounts: ["raised", "approved", "declined", "departments", "dept-hr", "dept-livestock", "dept-mva", "dept-sales", "dept-stores", "dept-tea", "dept-sugarcane", "dept-coffee", "dept-accounts", "dept-dispensary", "dept-rentals"], crops: ["summary", "sugarcane", "tea", "coffee", "fodder"] });
     const salesPart = async (part) => (await call("sales", "GET", `/reports/department?department=sales&part=${part}&period=day&date=${today}`)).reports[0];
     assert.deepEqual((await salesPart("vehicles")).sections.map((s) => s.title), ["Vehicles", "Vehicle trips and money"]);
     assert.deepEqual((await salesPart("store")).sections.map((s) => s.title), ["Store"]);

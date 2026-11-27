@@ -33,6 +33,8 @@ export const RESOURCES = {
   lactations: { dept: "livestock" },
   vaccinations: { dept: "livestock" },
   healthRecords: { dept: "livestock" },
+  feedFormulations: { dept: "livestock" },
+  feedings: { dept: "livestock" },
   milkRecords: { dept: "livestock" },
   milkTransfers: { dept: "livestock", read: ["mva"], actions: { receive: { depts: ["mva"] } } },
 

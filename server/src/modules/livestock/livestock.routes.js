@@ -1,17 +1,21 @@
 import express from "express";
 import prisma from "../../config/prisma.js";
-import { DAIRY_SESSIONS, DISEASE_RECORD_TYPES, optionLabel, RAW_MILK } from "../../config/catalog.js";
+import { DAIRY_SESSIONS, DISEASE_RECORD_TYPES, optionLabel, RAW_MILK, VACCINE_INTERVAL_MONTHS } from "../../config/catalog.js";
 import { allow } from "../../middleware/auth.js";
 import { audit } from "../../lib/audit.js";
 import { crud, dateRange, inTransaction } from "../../lib/crud.js";
 import { badRequest, conflict, notFound, ok } from "../../lib/http.js";
 import { nextNumber } from "../../lib/numbers.js";
-import { nairobiToday } from "../../lib/periods.js";
+import { addDays, nairobiToday } from "../../lib/periods.js";
 import { moveStock, productByCode } from "../../lib/stock.js";
 import { parseBody, parseItems, round2 } from "../../lib/validate.js";
+import { animalBrief, animalFilters, animalLinks, checkAnimalType, checkBreeding, linkAnimals } from "./herd.js";
+import feedsRouter from "./feeds.js";
 
 const router = express.Router();
-const animalBrief = { select: { id: true, tagNumber: true, name: true, sex: true } };
+/** A calf with how it was bred and its sire, for the calvings list. */
+const calfBrief = { select: { ...animalBrief.select, breedingMethod: true, sireDetails: true, sire: { select: { tagNumber: true, name: true } } } };
+const lactationInclude = { animal: animalBrief, calf: calfBrief, twinCalf: calfBrief };
 
 /** Dairy A milks in the morning and evening; Dairy C also at midday. */
 const checkSession = (dairy, session) => {
@@ -25,14 +29,14 @@ const checkSession = (dairy, session) => {
 // ---------------------------------------------------------------------
 const checkParents = async (tx, data, selfId) => {
   if (data.damId) {
-    if (data.damId === selfId) throw badRequest("An animal cannot be its own mother");
+    if (data.damId === selfId) throw badRequest("An animal cannot be its own dam");
     const dam = await tx.animal.findUnique({ where: { id: data.damId } });
-    if (!dam || dam.sex !== "female") throw badRequest("The mother (dam) must be a registered female animal");
+    if (!dam || dam.sex !== "female") throw badRequest("The dam must be a registered female animal");
   }
   if (data.sireId) {
-    if (data.sireId === selfId) throw badRequest("An animal cannot be its own father");
+    if (data.sireId === selfId) throw badRequest("An animal cannot be its own sire");
     const sire = await tx.animal.findUnique({ where: { id: data.sireId } });
-    if (!sire || sire.sex !== "male") throw badRequest("The father (sire) must be a registered male animal");
+    if (!sire || sire.sex !== "male") throw badRequest("The sire must be a registered male animal");
   }
 };
 
@@ -123,6 +127,7 @@ router.use("/animals", crud({
     name: "string",
     breed: "string",
     sex: "option:animalSex!",
+    animalType: "option:animalTypes!",
     dairy: "option:dairies",
     dateOfBirth: "date",
     source: "option:animalSource",
@@ -130,37 +135,43 @@ router.use("/animals", crud({
     damId: "id",
     sireId: "id",
     sireDetails: "string",
+    breedingMethod: "option:breedingMethods",
     status: "option:animalStatus",
     exitDate: "date",
     notes: "text",
   },
   include: { dam: animalBrief, sire: animalBrief },
   search: ["tagNumber", "name", "breed"],
-  filters: ["sex", "status", "breed", "dairy"],
+  filters: ["sex", "status", "breed", "dairy", "animalType", "breedingMethod"],
   orderBy: { tagNumber: "asc" },
   prepare: async (data, { tx, existing }) => {
+    checkAnimalType(data, existing);
+    checkBreeding(data, existing);
     await checkParents(tx, data, existing?.id);
     placeInDairy(data, existing);
     herdDates(data, existing || { status: "active", source: "born_on_farm" });
   },
   beforeDelete: async (animal, { tx }) => {
-    const [milk, lactations, calves] = await Promise.all([
+    const [milk, lactations, calves, vaccinations, health] = await Promise.all([
       tx.milkRecord.count({ where: { animalId: animal.id } }),
       tx.lactation.count({ where: { animalId: animal.id } }),
       tx.animal.count({ where: { OR: [{ damId: animal.id }, { sireId: animal.id }] } }),
+      tx.vaccinationAnimal.count({ where: { animalId: animal.id } }),
+      tx.healthRecordAnimal.count({ where: { animalId: animal.id } }),
     ]);
-    if (milk || lactations || calves) throw conflict("This animal has history. Change its status (sold, dead, culled) instead of deleting it.");
+    if (milk || lactations || calves || vaccinations || health) throw conflict("This animal has history. Change its status (sold, dead, culled) instead of deleting it.");
   },
 }));
 
 // ---------------------------------------------------------------------
-// Calving: registers the calf (or twins) with the mother and father, in
-// the mother's dairy (a heifer calf; a bull calf has none), and opens the
-// mother's next lactation.
+// Calving: registers the calf (or twins) with the dam and sire, in the
+// dam's dairy (a heifer calf; a bull calf has none), and opens the dam's
+// next lactation: she is a lactating cow, and the calf a calf.
 // ---------------------------------------------------------------------
 router.post("/calvings", allow("lactations", "write"), async (req, res) => {
   const data = parseBody({
     damId: "id!",
+    breedingMethod: "option:breedingMethods",
     sireId: "id",
     sireDetails: "string",
     calvingDate: "date!",
@@ -178,10 +189,11 @@ router.post("/calvings", allow("lactations", "write"), async (req, res) => {
     if (!data.twinTagNumber || !data.twinSex) throw badRequest("Enter the second calf's tag number and sex");
     if (data.twinTagNumber.toLowerCase() === data.calfTagNumber.toLowerCase()) throw badRequest("The twins need different tag numbers");
   }
+  checkBreeding(data);
   const result = await inTransaction(async (tx) => {
     await checkParents(tx, data);
     const dam = await tx.animal.findUnique({ where: { id: data.damId } });
-    if (dam.status !== "active") throw conflict("The mother is not an active animal");
+    if (dam.status !== "active") throw conflict("The dam is not an active animal");
     const tags = data.twins ? [data.calfTagNumber, data.twinTagNumber] : [data.calfTagNumber];
     const taken = await tx.animal.findFirst({ where: { OR: tags.map((tag) => ({ tagNumber: { equals: tag, mode: "insensitive" } })) } });
     if (taken) throw conflict(`Tag ${taken.tagNumber} is already in the herd register`);
@@ -192,14 +204,16 @@ router.post("/calvings", allow("lactations", "write"), async (req, res) => {
         tagNumber,
         name,
         sex,
+        animalType: "calf",
         breed: data.calfBreed || dam.breed,
-        // A heifer calf stays in her mother's dairy; a bull calf is not kept in a dairy.
+        // A heifer calf stays in her dam's dairy; a bull calf is not kept in a dairy.
         dairy: sex === "female" ? dam.dairy : null,
         dateOfBirth: data.calvingDate,
         source: "born_on_farm",
         damId: dam.id,
         sireId: data.sireId,
         sireDetails: data.sireDetails,
+        breedingMethod: data.breedingMethod,
       },
     });
     const calf = await born(data.calfTagNumber, data.calfName, data.calfSex);
@@ -214,7 +228,7 @@ router.post("/calvings", allow("lactations", "write"), async (req, res) => {
         notes: data.notes,
       },
     });
-    await tx.animal.update({ where: { id: dam.id }, data: { lactationCount: dam.lactationCount + 1 } });
+    await tx.animal.update({ where: { id: dam.id }, data: { lactationCount: dam.lactationCount + 1, animalType: "lactating" } });
     await audit(tx, { user: req.user, action: "calving", entity: "animal", entityId: dam.id, after: { calf, twin, lactation } });
     return { calf, twin, lactation };
   });
@@ -225,18 +239,19 @@ router.post("/calvings", allow("lactations", "write"), async (req, res) => {
 });
 
 const lactationRouter = express.Router();
+// Dried off, the cow is a dry cow until she calves again.
 lactationRouter.post("/:id/dry-off", allow("lactations", "write"), async (req, res) => {
   const { dryOffDate } = parseBody({ dryOffDate: "date!" }, req.body);
-  const lactation = await prisma.lactation.findUnique({ where: { id: req.params.id } });
-  if (!lactation) throw notFound("Lactation");
-  if (lactation.status !== "milking") throw conflict("This lactation has already ended");
-  if (dryOffDate < lactation.calvingDate) throw badRequest("Dry-off date is before the calving date");
-  const updated = await prisma.lactation.update({
-    where: { id: lactation.id },
-    data: { status: "dry", dryOffDate },
-    include: { animal: animalBrief, calf: animalBrief, twinCalf: animalBrief },
+  const updated = await inTransaction(async (tx) => {
+    const lactation = await tx.lactation.findUnique({ where: { id: req.params.id } });
+    if (!lactation) throw notFound("Lactation");
+    if (lactation.status !== "milking") throw conflict("This lactation has already ended");
+    if (dryOffDate < lactation.calvingDate) throw badRequest("Dry-off date is before the calving date");
+    await tx.animal.update({ where: { id: lactation.animalId }, data: { animalType: "dry" } });
+    const dried = await tx.lactation.update({ where: { id: lactation.id }, data: { status: "dry", dryOffDate }, include: lactationInclude });
+    await audit(tx, { user: req.user, action: "dry_off", entity: "lactation", entityId: lactation.id });
+    return dried;
   });
-  await audit(prisma, { user: req.user, action: "dry_off", entity: "lactation", entityId: lactation.id });
   ok(res, updated);
 });
 router.use("/lactations", crud({
@@ -245,7 +260,7 @@ router.use("/lactations", crud({
   model: "lactation",
   fields: {},
   updateFields: { notes: "text" },
-  include: { animal: animalBrief, calf: animalBrief, twinCalf: animalBrief },
+  include: lactationInclude,
   dateField: "calvingDate",
   filters: ["animalId", "status"],
   orderBy: { calvingDate: "desc" },
@@ -254,58 +269,104 @@ router.use("/lactations", crud({
 }));
 
 // ---------------------------------------------------------------------
-// Vaccinations and health
+// Vaccinations and health, each for animals chosen by tag or for a herd
+// group such as the whole herd (see ./herd.js).
 // ---------------------------------------------------------------------
+
+/**
+ * A vaccination names its type ("Other" by name), the dosage rate and, for a
+ * type given again every so often, the next vaccination date.
+ */
+const checkVaccination = (data, existing = {}) => {
+  const merged = { ...existing, ...data };
+  if (merged.vaccine === "other") {
+    if (!merged.vaccineName) throw badRequest("Write the name of the vaccine");
+  } else if (merged.vaccineName) {
+    data.vaccineName = null;
+  }
+  if (!merged.dose) throw badRequest("Enter the dosage rate, such as 2 ml per animal");
+  if (!merged.nextDueDate && VACCINE_INTERVAL_MONTHS[merged.vaccine]) throw badRequest("Enter the next vaccination date");
+  if (merged.nextDueDate && merged.nextDueDate <= merged.date) throw badRequest("The next vaccination date must be after the vaccination date");
+};
+
 router.use("/vaccinations", crud({
   resource: "vaccinations",
   model: "vaccination",
   fields: {
-    animalId: "id!",
+    herdGroup: "option:herdGroups",
     vaccine: "option:vaccines!",
+    vaccineName: "string",
     date: "date!",
     dose: "string",
     nextDueDate: "date",
     administeredBy: "string",
     notes: "text",
   },
-  include: { animal: animalBrief },
+  include: animalLinks("vaccination"),
   dateField: "date",
-  filters: ["animalId", "vaccine"],
-  orderBy: { date: "desc" },
+  filters: ["vaccine", "herdGroup"],
+  search: ["vaccineName", "notes"],
+  listWhere: animalFilters,
+  orderBy: [{ date: "desc" }, { createdAt: "desc" }],
+  prepare: async (data, { req, tx, existing }) => {
+    checkVaccination(data, existing);
+    await linkAnimals(tx, data, req.body, existing);
+  },
 }));
 
+const sameVaccine = (a, b) => a.vaccine === b.vaccine
+  && (a.vaccine !== "other" || (a.vaccineName || "").trim().toLowerCase() === (b.vaccineName || "").trim().toLowerCase());
+
+/**
+ * Vaccinations whose next date falls within ?days= (14 by default), or has
+ * passed, for animals still in the herd that have not had the same type of
+ * vaccination since. animalsDue counts them; animals chosen by tag are listed.
+ */
 router.get("/vaccinations-due", allow("vaccinations", "read"), async (req, res) => {
-  const days = Math.min(Number(req.query.days) || 14, 180);
-  const rows = await prisma.vaccination.findMany({
-    where: { nextDueDate: { not: null, lte: new Date(Date.now() + days * 86400000) }, animal: { status: "active" } },
-    include: { animal: animalBrief },
-    orderBy: { nextDueDate: "asc" },
+  const days = Math.min(Math.max(Number(req.query.days) || 14, 0), 180);
+  const due = await prisma.vaccination.findMany({
+    where: { nextDueDate: { not: null, lt: addDays(nairobiToday(), days + 1) } },
+    include: { animals: { select: { animalId: true, animal: { select: { ...animalBrief.select, status: true } } } } },
+    orderBy: [{ nextDueDate: "asc" }, { date: "asc" }],
   });
-  ok(res, rows);
+  if (!due.length) return ok(res, []);
+  const since = new Date(Math.min(...due.map((v) => v.date.getTime())));
+  const later = await prisma.vaccination.findMany({
+    where: { date: { gt: since }, vaccine: { in: [...new Set(due.map((v) => v.vaccine))] } },
+    select: { vaccine: true, vaccineName: true, date: true, animals: { select: { animalId: true } } },
+  });
+  const rows = due.flatMap(({ animals, ...vaccination }) => {
+    const again = new Set(later.filter((l) => l.date > vaccination.date && sameVaccine(l, vaccination)).flatMap((l) => l.animals.map((a) => a.animalId)));
+    const waiting = animals.filter((link) => link.animal.status === "active" && !again.has(link.animalId));
+    if (!waiting.length) return [];
+    return [{
+      ...vaccination,
+      animalsDue: waiting.length,
+      animals: vaccination.herdGroup ? [] : waiting.map((link) => ({ animal: link.animal })),
+    }];
+  });
+  return ok(res, rows);
 });
 
 /**
- * A disease case names the disease (from the list); a treatment names the
- * disease or describes the treatment; "Other" is written in the details.
- * Checks, deworming and dipping describe what was done instead.
+ * As in the health book: the DX, the treatment, remarks. A disease case names
+ * the DX from the list; a treatment names it or describes the treatment;
+ * "Other" is written in the details. Herd checks, deworming and dipping say
+ * what was done or checked, or give the treatment, and may name a DX too.
  */
 const checkHealth = (data, existing = {}) => {
   const merged = { ...existing, ...data };
-  if (!DISEASE_RECORD_TYPES.includes(merged.recordType)) {
-    if (merged.disease) data.disease = null;
-    if (!merged.condition) throw badRequest("Say what was done or checked");
-    return;
-  }
-  if (merged.recordType === "disease" && !merged.disease) throw badRequest("Choose the disease");
-  if (merged.disease === "other" && !merged.condition) throw badRequest("Write the disease in the details");
-  if (!merged.disease && !merged.condition) throw badRequest("Choose the disease treated, or describe the treatment");
+  if (merged.recordType === "disease" && !merged.disease) throw badRequest("Choose the DX (diagnosis)");
+  if (merged.disease === "other" && !merged.condition) throw badRequest("Write the DX in the details");
+  if (merged.recordType === "treatment" && !merged.disease && !merged.condition) throw badRequest("Choose the DX treated, or describe the treatment");
+  if (!DISEASE_RECORD_TYPES.includes(merged.recordType) && !merged.condition && !merged.treatment) throw badRequest("Say what was done or checked, or the treatment given");
 };
 
 router.use("/health-records", crud({
   resource: "healthRecords",
   model: "healthRecord",
   fields: {
-    animalId: "id",
+    herdGroup: "option:herdGroups",
     recordType: "option:healthRecordTypes!",
     date: "date!",
     disease: "option:diseases",
@@ -316,12 +377,16 @@ router.use("/health-records", crud({
     outcome: "option:healthOutcomes",
     notes: "text",
   },
-  include: { animal: animalBrief },
+  include: animalLinks("healthRecord"),
   dateField: "date",
-  filters: ["animalId", "recordType", "outcome", "disease"],
-  search: ["condition", "treatment"],
-  orderBy: { date: "desc" },
-  prepare: (data, { existing }) => checkHealth(data, existing),
+  filters: ["recordType", "outcome", "disease", "herdGroup"],
+  search: ["condition", "treatment", "notes"],
+  listWhere: animalFilters,
+  orderBy: [{ date: "desc" }, { createdAt: "desc" }],
+  prepare: async (data, { req, tx, existing }) => {
+    checkHealth(data, existing);
+    await linkAnimals(tx, data, req.body, existing);
+  },
 }));
 
 // ---------------------------------------------------------------------
@@ -480,5 +545,8 @@ router.use("/milk-transfers", crud({
     if (transfer.status !== "sent") throw conflict("A received transfer cannot be deleted");
   },
 }));
+
+// Feed formulations, the feed given each day, and the herd today for the dashboard.
+router.use(feedsRouter);
 
 export default router;

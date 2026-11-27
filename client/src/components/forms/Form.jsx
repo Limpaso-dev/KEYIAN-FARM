@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useId, useRef, useState } from "react";
-import { CircleAlert, FileText, Paperclip, Plus, Search, Trash2 } from "lucide-react";
+import { CircleAlert, FileText, Paperclip, Plus, Search, Trash2, X } from "lucide-react";
 import { useAuth } from "../../context/useAuth";
 import { errorMessage } from "../../lib/api";
 import { cx } from "../../lib/cx";
@@ -10,15 +10,18 @@ import { Alert, Button, FieldWrap, Input, Kbd, Modal, Select, Spinner, Textarea 
 
 // Field definition:
 //   { name, label, type, required, options | ref, span (2: full width, "third"), help, placeholder,
-//     showIf(values), readOnly, step, min, columns (items), fixedRows, accept and maxBytes (file) }
+//     showIf(values), readOnly, step, min, columns (items), fixedRows, totals(rows) (items), accept and maxBytes (file) }
 // required, readOnly and help may be functions of the form's values; optionFilter(option, values, meta) narrows a list;
 // onSelect(row, values, meta) returns other values to set when the field changes.
 // type: text | email | tel | number | date | month | textarea | select |
 //       checkbox | items | display | note (render(values): a line of context across the form, not a field) |
 //       file (a file from the device, read here: { name, size, data } with data in base64;
-//             one already saved is { name, size, existing: true }; null when there is none)
+//             one already saved is { name, size, existing: true }; null when there is none) |
+//       multiselect (several records from `ref`, as a list of ids; typedKey(row) is what a typed
+//             word must equal to choose it, such as a tag number; knownRows(values) are rows
+//             already chosen that the list may not hold, such as an animal sold since)
 // options: name of a server option list (string) or [{ value, label }]
-// ref: { path, params, label(row), filter(row) } - options from records
+// ref: { path, params, label(row), filter(row), hint(row, label) } - options from records
 
 /** Whether a field must be filled in, given what else is on the form. */
 const isRequired = (field, values) => (typeof field.required === "function" ? Boolean(field.required(values || {})) : Boolean(field.required));
@@ -106,6 +109,103 @@ const FileInput = ({ field, value, onChange, id, invalid, disabled, describedBy 
   );
 };
 
+/**
+ * Several records chosen from a list, such as the animals on a health record:
+ * those chosen show as chips; the box narrows the list below to tick more.
+ * Typing several tag numbers (914, 1013 1016) and pressing Enter chooses
+ * them all, and names any not found.
+ */
+const MultiSelect = ({ field, loaded, value, onChange, id, invalid, describedBy, disabled, values }) => {
+  const { label: optionLabel } = useAuth();
+  const [term, setTerm] = useState("");
+  const [note, setNote] = useState("");
+  const chosen = Array.isArray(value) ? value : [];
+  if (loaded === null) return <Input id={id} tall disabled placeholder="Loading..." />;
+
+  // Rows already chosen that the list leaves out (an animal sold since) still show by name.
+  const extra = (field.knownRows?.(values) || []).filter((row) => !loaded.some((o) => o.value === row.id));
+  // In number order, so tag 914 comes before 1013.
+  const options = [...loaded, ...extra.map((row) => ({ value: row.id, label: field.ref.label(row), row }))]
+    .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }));
+  const byValue = new Map(options.map((o) => [o.value, o]));
+  const needle = term.trim().toLowerCase();
+  const shown = needle && !/[\s,;]/.test(term.trim()) ? options.filter((o) => o.label.toLowerCase().includes(needle)) : options;
+  const typedKey = (o) => String(field.typedKey ? field.typedKey(o.row) : o.label).toLowerCase();
+
+  const toggle = (optionValue) => onChange(chosen.includes(optionValue) ? chosen.filter((v) => v !== optionValue) : [...chosen, optionValue]);
+  const addTyped = () => {
+    const words = term.split(/[\s,;]+/).filter(Boolean);
+    if (!words.length) return;
+    const found = [];
+    const missing = [];
+    for (const word of words) {
+      const option = options.find((o) => typedKey(o) === word.toLowerCase());
+      if (option) found.push(option.value);
+      else missing.push(word);
+    }
+    // A single word that is not a whole tag: the one entry it narrows the list to.
+    if (words.length === 1 && !found.length && shown.length === 1) {
+      found.push(shown[0].value);
+      missing.length = 0;
+    }
+    if (found.length) onChange([...new Set([...chosen, ...found])]);
+    setNote(missing.length ? `Not in the list: ${missing.join(", ")}` : "");
+    setTerm(missing.join(" "));
+  };
+
+  return (
+    <div className={cx("overflow-hidden rounded-lg border bg-white", invalid ? "border-rose-400" : "border-slate-300", disabled && "opacity-60")}>
+      {chosen.length > 0 && (
+        <ul className="flex flex-wrap gap-1.5 border-b border-slate-100 px-2.5 py-2" aria-label={`${field.label}: chosen`}>
+          {chosen.map((v) => {
+            const text = byValue.get(v)?.label || "Not in the list";
+            return (
+              <li key={v} className="inline-flex items-center gap-1 rounded-full bg-primary-50 py-0.5 pl-2.5 pr-1 text-xs font-medium text-primary-900 ring-1 ring-inset ring-primary-200">
+                {text}
+                <button type="button" disabled={disabled} aria-label={`Remove ${text}`} onClick={() => toggle(v)} className="rounded-full p-0.5 text-primary-700 transition hover:bg-primary-100 hover:text-primary-900"><X size={12} aria-hidden /></button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <div className="relative border-b border-slate-100 p-2">
+        <Search size={15} className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden />
+        <Input
+          id={id}
+          type="search"
+          value={term}
+          disabled={disabled}
+          placeholder={field.placeholder}
+          aria-invalid={invalid || undefined}
+          aria-describedby={describedBy}
+          className={cx("pl-8", invalid && INVALID)}
+          onChange={(e) => { setTerm(e.target.value); setNote(""); }}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" || e.ctrlKey || e.metaKey) return;
+            e.preventDefault();
+            addTyped();
+          }}
+        />
+      </div>
+      <ul className="scrollbar-thin max-h-56 overflow-y-auto py-1" aria-label={`${field.label}: list`}>
+        {shown.map((o) => (
+          <li key={o.value}>
+            <label className="flex cursor-pointer items-center gap-2.5 px-3 py-1.5 text-sm transition hover:bg-slate-50">
+              <input type="checkbox" checked={chosen.includes(o.value)} disabled={disabled} onChange={() => toggle(o.value)} className="h-4 w-4 shrink-0 rounded border-slate-300 accent-primary-700" />
+              <span className="min-w-0 truncate font-medium text-slate-800">{o.label}</span>
+              {field.ref.hint && <span className="ml-auto shrink-0 text-xs text-slate-500">{field.ref.hint(o.row, optionLabel)}</span>}
+            </label>
+          </li>
+        ))}
+        {!shown.length && <li className="px-3 py-2 text-sm text-slate-500">{needle ? "No match" : "Nothing to choose from"}</li>}
+      </ul>
+      <p className="border-t border-slate-100 bg-slate-50/70 px-3 py-1.5 text-xs text-slate-500" aria-live="polite">
+        {chosen.length} chosen{note && <span className="font-medium text-amber-800"> · {note}</span>}
+      </p>
+    </div>
+  );
+};
+
 const Control = ({ field, value, onChange, id, invalid, values }) => {
   const options = useOptions(field, values);
   const common = {
@@ -136,6 +236,8 @@ const Control = ({ field, value, onChange, id, invalid, values }) => {
       return <div className="flex min-h-10 items-center rounded-lg border border-dashed border-slate-300 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-800">{field.render ? field.render(value) : value}</div>;
     case "file":
       return <FileInput field={field} value={value} onChange={onChange} id={id} invalid={invalid} disabled={common.disabled} describedBy={common["aria-describedby"]} />;
+    case "multiselect":
+      return <MultiSelect field={field} loaded={options} value={value} onChange={onChange} id={id} invalid={invalid} disabled={common.disabled} describedBy={common["aria-describedby"]} values={values} />;
     default:
       return (
         <Input
@@ -200,6 +302,8 @@ const ItemsField = ({ field, value, onChange, invalid }) => {
     onChange(copy);
   };
   const total = field.total ? rows.reduce((sum, row) => sum + (Number(field.total(row)) || 0), 0) : null;
+  // totals(rows): a total under several columns, { [column]: text }, such as the kg and the share of a batch.
+  const totals = field.totals && rows.length ? field.totals(rows) : null;
   return (
     <div className={cx("overflow-hidden rounded-lg border bg-white", invalid ? "border-rose-400" : "border-slate-200")}>
       {search && (
@@ -232,7 +336,7 @@ const ItemsField = ({ field, value, onChange, invalid }) => {
                   {inline.map((c) => (
                     <td key={c.name} className="px-2 py-1.5 align-top first:pl-3">
                       {c.type === "display"
-                        ? <span className="block py-2 font-medium text-slate-800">{c.render ? c.render(row) : row[c.name]}</span>
+                        ? <span className="block py-2 font-medium text-slate-800">{c.render ? c.render(row, rows) : row[c.name]}</span>
                         : <Control field={{ ...c, required: c.required }} values={row} value={row[c.name]} onChange={(next, picked) => update(index, c.name, next, picked)} id={`${field.name}-${index}-${c.name}`} />}
                     </td>
                   ))}
@@ -252,7 +356,7 @@ const ItemsField = ({ field, value, onChange, invalid }) => {
                           <label htmlFor={c.type === "display" ? undefined : id} className="shrink-0 text-xs font-medium text-slate-500">{c.label}{c.required && <span className="text-rose-600">*</span>}</label>
                           <div className="min-w-0 flex-1">
                             {c.type === "display"
-                              ? <span className="block text-sm text-slate-700">{c.render ? c.render(row) : row[c.name]}</span>
+                              ? <span className="block text-sm text-slate-700">{c.render ? c.render(row, rows) : row[c.name]}</span>
                               : <Control field={{ ...c, required: c.required }} values={row} value={row[c.name]} onChange={(next, picked) => update(index, c.name, next, picked)} id={id} />}
                           </div>
                         </div>
@@ -265,6 +369,14 @@ const ItemsField = ({ field, value, onChange, invalid }) => {
             {!rows.length && <tr><td colSpan={span} className="px-3 py-4 text-center text-sm text-slate-500">No lines yet</td></tr>}
             {rows.length > 0 && !shown.length && <tr><td colSpan={span} className="px-3 py-4 text-center text-sm text-slate-500">{search?.empty ? search.empty(term.trim()) : "No match"}</td></tr>}
           </tbody>
+          {totals && (
+            <tfoot>
+              <tr className="border-t border-slate-200 bg-slate-50 font-semibold text-slate-900">
+                {inline.map((c, i) => <td key={c.name} className="px-3 py-2.5 tabular-nums">{i === 0 ? "Total" : totals[c.name] ?? ""}</td>)}
+                {!field.fixedRows && <td />}
+              </tr>
+            </tfoot>
+          )}
           {total !== null && (
             <tfoot><tr className="border-t border-slate-200 bg-slate-50 font-semibold text-slate-900"><td className="px-3 py-2.5" colSpan={inline.length - 1}>Total</td><td className="px-2 py-2.5 tabular-nums">{field.formatTotal ? field.formatTotal(total) : total}</td>{!field.fixedRows && <td />}</tr></tfoot>
           )}
@@ -323,7 +435,7 @@ const validate = (fields, values) => {
       continue;
     }
     if (isEmpty(v) || (typeof v === "string" && !v.trim())) {
-      if (isRequired(f, values)) errors[f.name] = `${f.label || "This field"} is required.`;
+      if (isRequired(f, values)) errors[f.name] = f.type === "multiselect" ? "Choose at least one." : `${f.label || "This field"} is required.`;
       continue;
     }
     if (f.type === "email" && !EMAIL.test(String(v).trim())) errors[f.name] = "Enter a valid email address, like name@example.com.";
@@ -351,7 +463,7 @@ export const FormFields = ({ fields, values, setValue, errors = {} }) => (
         );
       }
       const id = `field-${field.name}`;
-      const span = field.span === 2 || ["textarea", "items", "file"].includes(field.type) ? "sm:col-span-6" : field.span === "third" ? "sm:col-span-2" : "sm:col-span-3";
+      const span = field.span === 2 || ["textarea", "items", "file", "multiselect"].includes(field.type) ? "sm:col-span-6" : field.span === "third" ? "sm:col-span-2" : "sm:col-span-3";
       const error = errors[field.name];
       return (
         <FieldWrap key={field.name} label={field.type === "checkbox" ? null : field.label} htmlFor={id} required={isRequired(field, values)} help={helpOf(field, values)} error={error} className={span}>

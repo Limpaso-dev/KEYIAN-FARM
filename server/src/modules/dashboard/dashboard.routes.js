@@ -1,7 +1,7 @@
 import express from "express";
 import prisma from "../../config/prisma.js";
 import { canReadReport, productRequestRules, requisitionRules, storeRequestRules } from "../../config/access.js";
-import { DAIRY_SESSIONS, OPTIONS, optionValues, REPORT_PARTS } from "../../config/catalog.js";
+import { ANIMAL_TYPES_BY_SEX, DAIRY_SESSIONS, OPTIONS, optionValues, REPORT_PARTS, VACCINE_INTERVAL_MONTHS } from "../../config/catalog.js";
 import { ok } from "../../lib/http.js";
 import { isoDay, resolvePeriod } from "../../lib/periods.js";
 import { BUILDERS, fullReport } from "../reports/builders.js";
@@ -9,7 +9,13 @@ import { BUILDERS, fullReport } from "../reports/builders.js";
 const router = express.Router();
 
 // Reference lists for drop-downs.
-router.get("/meta", (req, res) => ok(res, { ...OPTIONS, reportParts: REPORT_PARTS, dairySessions: DAIRY_SESSIONS }));
+router.get("/meta", (req, res) => ok(res, {
+  ...OPTIONS,
+  reportParts: REPORT_PARTS,
+  dairySessions: DAIRY_SESSIONS,
+  animalTypesBySex: ANIMAL_TYPES_BY_SEX,
+  vaccineIntervals: VACCINE_INTERVAL_MONTHS,
+}));
 
 // Today's headline figures for the departments this user can see.
 router.get("/dashboard", async (req, res) => {

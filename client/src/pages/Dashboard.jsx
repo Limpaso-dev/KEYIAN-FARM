@@ -8,6 +8,7 @@ import { useAuth } from "../context/useAuth";
 import { cx } from "../lib/cx";
 import { compactMoney, date, greeting, lastDays, money, number, shortDate, timeAgo, today, weekday } from "../lib/format";
 import { useFetch } from "../lib/useFetch";
+import { herdText, vaccineText } from "../modules/livestock/herd";
 import { navForDepartment, navigation, opensDepartment } from "../navigation";
 
 const DAYS = 14;
@@ -165,6 +166,59 @@ const RecentActivity = ({ items, loading }) => (
   </Section>
 );
 
+/** The herd by type, as the herd register counts it. */
+const HERD_TYPES = [
+  ["lactating", "Lactating cows"],
+  ["dry", "Dry cows"],
+  ["heifer", "Heifers"],
+  ["calf", "Calves"],
+  ["steer", "Steers"],
+  ["breeding_bull", "Breeding bulls"],
+];
+
+/**
+ * The herd today, for those who see Livestock: the animals of each type,
+ * those under treatment, and the feed given today.
+ */
+const HerdToday = ({ data, loading, label, className }) => {
+  const fed = data?.feedToday || [];
+  return (
+    <Section
+      className={className}
+      title="Herd today"
+      description={data ? `${number(data.total)} ${plural(data.total, "animal")} in the herd` : "The herd by type"}
+      aside={<Link to="/livestock?tab=herd" className="inline-flex shrink-0 items-center gap-1 text-sm font-medium text-primary-700 hover:text-primary-900 hover:underline">Open Herd <ArrowRight size={14} aria-hidden /></Link>}
+    >
+      {loading && !data ? <ListSkeleton rows={2} height="h-10" /> : data && (
+        <>
+          <dl className="grid grid-cols-2 gap-x-8 sm:grid-cols-3">
+            {HERD_TYPES.map(([type, name]) => (
+              <div key={type} className="flex items-baseline justify-between gap-3 border-b border-slate-200 py-2.5">
+                <dt className="text-[13px] text-slate-600">{name}</dt>
+                <dd className="text-sm font-semibold tabular-nums text-slate-900">{number(data.types[type] || 0)}</dd>
+              </div>
+            ))}
+          </dl>
+          <dl className="grid grid-cols-1 gap-x-8 sm:grid-cols-3">
+            <div className="flex items-baseline justify-between gap-3 border-b border-slate-200 py-2.5">
+              <dt className="text-[13px] text-slate-600"><Link to="/livestock?tab=health" className="hover:text-slate-900 hover:underline">Under treatment</Link></dt>
+              <dd className={cx("text-sm font-semibold tabular-nums", data.underTreatment ? "text-amber-800" : "text-slate-900")}>{number(data.underTreatment)}</dd>
+            </div>
+            <div className="flex items-baseline justify-between gap-3 border-b border-slate-200 py-2.5 sm:col-span-2">
+              <dt className="shrink-0 text-[13px] text-slate-600"><Link to="/livestock?tab=feeding" className="hover:text-slate-900 hover:underline">Feed today</Link></dt>
+              <dd className="min-w-0 text-right text-sm text-slate-900">
+                {fed.length
+                  ? fed.map((f) => `${number(f.quantity)} ${label("feedUnits", f.unit).toLowerCase()} ${f.feed}`).join(" · ")
+                  : <span className="text-slate-500">None recorded yet</span>}
+              </dd>
+            </div>
+          </dl>
+        </>
+      )}
+    </Section>
+  );
+};
+
 const STOCK_ROWS = 12;
 const stockRank = (item) => (Number(item.quantityOnHand) <= 0 ? 0 : Number(item.quantityOnHand) <= Number(item.reorderLevel) ? 1 : 2);
 
@@ -289,6 +343,7 @@ const Dashboard = () => {
   const storeStock = useFetch(runsStores ? "/stores/stock" : null);
   const lowStock = { data: storeStock.data?.filter((item) => stockRank(item) < 2) };
   const vaccinations = useFetch(can("vaccinations") ? "/livestock/vaccinations-due" : null, { days: 7 });
+  const herdToday = useFetch(can("animals") ? "/livestock/herd-summary" : null);
   const contracts = useFetch(can("contracts") ? "/hr/contracts-expiring" : null, { days: 30 });
   const salaries = useFetch(can("payroll", "pay") ? "/hr/payroll" : null, { status: "with_finance" });
 
@@ -361,7 +416,7 @@ const Dashboard = () => {
   }
   if (data?.storeRequests?.toHandle > 0) attention.push({ key: "storeAsked", severity: "medium", count: data.storeRequests.toHandle, title: `${plural(data.storeRequests.toHandle, "Request")} for store items`, detail: "Dispatch the items to the departments", to: "/stores?tab=requests" });
   if (lowStock.data?.length) attention.push({ key: "stock", severity: "high", count: lowStock.data.length, title: `Store ${plural(lowStock.data.length, "item")} at or below reorder level`, detail: lowStock.data.slice(0, 3).map((i) => i.name).join(", "), to: "/stores?tab=stock" });
-  if (vaccinations.data?.length) attention.push({ key: "vacc", severity: "medium", count: vaccinations.data.length, title: `${plural(vaccinations.data.length, "Vaccination")} due within 7 days`, detail: vaccinations.data.slice(0, 3).map((v) => `${v.animal?.tagNumber || ""} ${label("vaccines", v.vaccine)}`.trim()).join(", "), to: "/livestock?tab=vaccinations" });
+  if (vaccinations.data?.length) attention.push({ key: "vacc", severity: "medium", count: vaccinations.data.length, title: `${plural(vaccinations.data.length, "Vaccination")} due within 7 days`, detail: vaccinations.data.slice(0, 3).map((v) => `${vaccineText(v, label)}: ${herdText(v, label)}`).join("; "), to: "/livestock?tab=vaccinations" });
   if (contracts.data?.length) attention.push({ key: "contracts", severity: "low", count: contracts.data.length, title: `${plural(contracts.data.length, "Contract")} ending within 30 days`, detail: contracts.data.slice(0, 3).map((c) => `${c.employee?.firstName || ""} ${c.employee?.lastName || ""}`.trim()).join(", "), to: "/hr?tab=contracts" });
   if (salaries.data?.length) attention.push({ key: "salaries", severity: "medium", count: salaries.data.length, title: `Staff ${salaries.data.length === 1 ? "salary" : "salaries"} to pay`, detail: `${money(salaries.data.reduce((sum, line) => sum + line.netPay, 0))} sent by HR`, to: "/accounts?tab=salaries" });
   const onRoad = (dispatches.data || []).filter((d) => d.status === "dispatched" && dayOf(d.date) < day).length;
@@ -426,6 +481,7 @@ const Dashboard = () => {
               />
             </ChartSection>
           )}
+          {can("animals") && <HerdToday data={herdToday.data} loading={herdToday.loading} label={label} />}
           {(showSales || showCash) && (
             <div className={cx("grid grid-cols-1 gap-x-10 gap-y-10", showSales && showCash && "lg:grid-cols-2")}>
               {showSales && (

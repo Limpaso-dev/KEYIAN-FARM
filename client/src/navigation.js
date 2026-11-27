@@ -120,12 +120,14 @@ export const navigation = [
     ],
   },
   {
-    label: "Livestock", path: "/livestock", icon: PawPrint, group: "departments", department: "livestock", hint: "Herd, health, milk records", visible: member("livestock"),
+    label: "Livestock", path: "/livestock", icon: PawPrint, group: "departments", department: "livestock", hint: "Herd, health, feeds, milk records", visible: member("livestock"),
     sections: [
       { key: "herd", label: "Herd", group: "Animals", show: can("animals") },
       { key: "lactations", label: "Calvings & lactations", group: "Animals", show: can("lactations") },
       { key: "vaccinations", label: "Vaccinations", group: "Animal health", show: can("vaccinations") },
       { key: "health", label: "Health", group: "Animal health", show: can("healthRecords") },
+      { key: "feeding", label: "Feeding", group: "Feeds", show: can("feedings") },
+      { key: "formulations", label: "Feed formulations", group: "Feeds", show: can("feedFormulations") },
       { key: "milk", label: "Milk records", group: "Milk", show: can("milkRecords") },
       { key: "transfers", label: "To MVA", group: "Milk", show: can("milkTransfers") },
     ],

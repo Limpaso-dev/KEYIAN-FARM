@@ -299,37 +299,42 @@ model JobApplicant {
 // =====================================================================
 
 model Animal {
-  id             String         @id @default(uuid())
-  tagNumber      String         @unique
+  id             String               @id @default(uuid())
+  tagNumber      String               @unique
   name           String?
   breed          String?
   sex            String
+  /// calf | heifer | lactating | dry | steer | breeding_bull (config/catalog.js animalTypes).
+  /// A calving makes the dam a lactating cow and the calf a calf; drying her off makes her a dry cow.
+  animalType     String
   /// dairy_a | dairy_c: where a female is kept and milked. Males are not kept in a dairy (empty).
   dairy          String?
   dateOfBirth    DateTime?
-  source         String         @default("born_on_farm")
+  source         String               @default("born_on_farm")
   /// When a bought or donated animal joined the herd.
-  acquiredDate   DateTime?      @db.Date
+  acquiredDate   DateTime?            @db.Date
   /// When it was sold, died or was culled (status other than active).
-  exitDate       DateTime?      @db.Date
+  exitDate       DateTime?            @db.Date
   damId          String?
   sireId         String?
   sireDetails    String?
-  lactationCount Int            @default(0)
-  status         String         @default("active")
+  /// How it was bred: natural (mating) | ai; empty when not recorded.
+  breedingMethod String?
+  lactationCount Int                  @default(0)
+  status         String               @default("active")
   notes          String?
-  createdAt      DateTime       @default(now())
-  updatedAt      DateTime       @updatedAt
-  dam            Animal?        @relation("Dam", fields: [damId], references: [id], onDelete: SetNull)
-  sire           Animal?        @relation("Sire", fields: [sireId], references: [id], onDelete: SetNull)
-  calvesAsDam    Animal[]       @relation("Dam")
-  calvesAsSire   Animal[]       @relation("Sire")
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+  dam            Animal?              @relation("Dam", fields: [damId], references: [id], onDelete: SetNull)
+  sire           Animal?              @relation("Sire", fields: [sireId], references: [id], onDelete: SetNull)
+  calvesAsDam    Animal[]             @relation("Dam")
+  calvesAsSire   Animal[]             @relation("Sire")
   lactations     Lactation[]
-  vaccinations   Vaccination[]
-  healthRecords  HealthRecord[]
+  vaccinations   VaccinationAnimal[]
+  healthRecords  HealthRecordAnimal[]
   milkRecords    MilkRecord[]
-  bornAt         Lactation[]    @relation("LactationCalf")
-  bornTwinAt     Lactation[]    @relation("LactationTwin")
+  bornAt         Lactation[]          @relation("LactationCalf")
+  bornTwinAt     Lactation[]          @relation("LactationTwin")
 
   @@index([status, sex])
   @@index([dairy, status])
@@ -355,44 +360,132 @@ model Lactation {
   @@unique([animalId, lactationNumber])
 }
 
+/// A vaccination: given to animals chosen by tag, or to a group such as the
+/// whole herd (herdGroup), whose animals on the day are linked to it.
 model Vaccination {
-  id             String    @id @default(uuid())
-  animalId       String
-  /// fmd | lsd | blanthax (config/catalog.js vaccines)
+  id             String              @id @default(uuid())
+  /// The vaccination type: fmd | lsd | blanthax | other (config/catalog.js vaccines).
   vaccine        String
+  /// The vaccine's name when the type is "other".
+  vaccineName    String?
+  /// whole_herd | in_milk | ... (config/catalog.js herdGroups); empty for animals chosen by tag.
+  herdGroup      String?
   date           DateTime
+  /// The dosage rate, such as "2 ml per animal".
   dose           String?
+  /// The next vaccination date.
   nextDueDate    DateTime?
   administeredBy String?
   notes          String?
-  createdAt      DateTime  @default(now())
-  animal         Animal    @relation(fields: [animalId], references: [id], onDelete: Restrict)
+  createdAt      DateTime            @default(now())
+  animals        VaccinationAnimal[]
 
   @@index([date])
 }
 
-/// Disease cases, treatments and herd health checks. animalId is empty
-/// for herd-wide events such as dipping or deworming the whole herd.
+model VaccinationAnimal {
+  vaccinationId String
+  animalId      String
+  vaccination   Vaccination @relation(fields: [vaccinationId], references: [id], onDelete: Cascade)
+  animal        Animal      @relation(fields: [animalId], references: [id], onDelete: Restrict)
+
+  @@id([vaccinationId, animalId])
+  @@index([animalId])
+}
+
+/// Disease cases, treatments and herd health, as in the health book: the
+/// date, the animals (by tag, or a group such as the whole herd, whose animals
+/// on the day are linked), the DX, the treatment and remarks.
 model HealthRecord {
-  id         String   @id @default(uuid())
-  animalId   String?
+  id         String               @id @default(uuid())
+  /// whole_herd | in_milk | ... (config/catalog.js herdGroups); empty for animals chosen by tag.
+  herdGroup  String?
   recordType String
   date       DateTime
-  /// The disease (config/catalog.js diseases), for disease cases and treatments.
+  /// The DX: a disease from config/catalog.js diseases.
   disease    String?
-  /// Details: what was checked or given, or the disease when it is "other".
+  /// Details: the DX when it is "other", or what was done or checked.
   condition  String?
   treatment  String?
   vet        String?
-  cost       Decimal  @default(0) @db.Decimal(18, 2)
-  outcome    String   @default("under_treatment")
+  cost       Decimal              @default(0) @db.Decimal(18, 2)
+  outcome    String               @default("under_treatment")
+  /// Remarks.
   notes      String?
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
-  animal     Animal?  @relation(fields: [animalId], references: [id], onDelete: Restrict)
+  createdAt  DateTime             @default(now())
+  updatedAt  DateTime             @updatedAt
+  animals    HealthRecordAnimal[]
 
   @@index([date, recordType])
   @@index([disease])
+}
+
+model HealthRecordAnimal {
+  healthRecordId String
+  animalId       String
+  healthRecord   HealthRecord @relation(fields: [healthRecordId], references: [id], onDelete: Cascade)
+  animal         Animal       @relation(fields: [animalId], references: [id], onDelete: Restrict)
+
+  @@id([healthRecordId, animalId])
+  @@index([animalId])
+}
+
+/// A feed formulation (ration) as the farm mixes it: the ingredients of one
+/// batch in kg, who it is for and how much to feed. Once feed has been given
+/// from it, its ingredients stay as they were; a new mix is a new formulation.
+model FeedFormulation {
+  id          String           @id @default(uuid())
+  name        String           @unique
+  /// whole_herd | in_milk | ... (config/catalog.js herdGroups): who it is mixed for.
+  herdGroup   String
+  /// How much to feed, such as "1 kg per 2 litres of milk".
+  feedingRate String?
+  notes       String?
+  isActive    Boolean          @default(true)
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+  ingredients FeedIngredient[]
+  feedings    Feeding[]
+}
+
+model FeedIngredient {
+  id            String          @id @default(uuid())
+  formulationId String
+  ingredient    String
+  /// Kg in one batch.
+  quantity      Decimal         @db.Decimal(12, 2)
+  position      Int             @default(0)
+  formulation   FeedFormulation @relation(fields: [formulationId], references: [id], onDelete: Cascade)
+
+  @@index([formulationId])
+}
+
+/// Feed given on a day to a group of the herd (in a dairy, or wherever the
+/// group is kept): a feed by name, or one of the farm's formulations.
+model Feeding {
+  id            String           @id @default(uuid())
+  date          DateTime         @db.Date
+  /// dairy_a | dairy_c; empty for animals not kept in a dairy, or both dairies.
+  dairy         String?
+  /// whole_herd | in_milk | ... (config/catalog.js herdGroups)
+  herdGroup     String
+  /// formulation | napier | hay | ... (config/catalog.js feeds)
+  feed          String
+  formulationId String?
+  /// The feed's name when it is "other".
+  feedName      String?
+  quantity      Decimal          @db.Decimal(12, 2)
+  /// kg | bales | litres (config/catalog.js feedUnits); a formulation is in kg.
+  unit          String
+  /// The animals fed: the group's animals (in the dairy) that day, unless entered.
+  animals       Int
+  notes         String?
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+  formulation   FeedFormulation? @relation(fields: [formulationId], references: [id], onDelete: Restrict)
+
+  @@index([date])
+  @@index([formulationId])
 }
 
 /// Milk per cow per session, in litres. Dairy A milks in the

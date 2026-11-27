@@ -1,8 +1,9 @@
-import { DAIRY_SESSIONS, optionLabel, optionValues, RAW_MILK, REPORT_PARTS } from "../../config/catalog.js";
-import { addDays, bucketsOf, dayText } from "../../lib/periods.js";
+import { DAIRY_SESSIONS, DISEASE_RECORD_TYPES, optionLabel, optionValues, RAW_MILK, REPORT_PARTS } from "../../config/catalog.js";
+import { addDays, bucketsOf, dayText, nairobiToday } from "../../lib/periods.js";
 import { productOrder } from "../../lib/stock.js";
 import { round2 } from "../../lib/validate.js";
 import { ageText as cropAge, cycleName, standingSince } from "../crops/cropCycle.js";
+import { feedText } from "../livestock/herd.js";
 import { outputFigures, productionDays } from "../mva/production.js";
 
 // Department reports for any period (see lib/periods.js): a day, a week, two
@@ -102,21 +103,39 @@ const hr = async (db, range) => {
 
 /** Under a year old is a calf. */
 const CALF_DAYS = 365;
-/** A cow with no calving on record counts as milking if milked in the last week. */
-const RECENTLY_MILKED_DAYS = 7;
-const HERD_CLASSES = [
-  ["milking", "Milking cows", "Milking cow"],
-  ["dry", "Dry cows", "Dry cow"],
-  ["heifer", "Heifers", "Heifer"],
-  ["femaleCalf", "Female calves", "Female calf"],
-  ["bull", "Bulls", "Bull"],
-  ["maleCalf", "Male calves", "Male calf"],
+/** The herd table's columns: the animal types (config/catalog.js animalTypes), counted. */
+const HERD_TYPES = [
+  ["lactating", "Lactating cows"],
+  ["dry", "Dry cows"],
+  ["heifer", "Heifers"],
+  ["calf", "Calves"],
+  ["steer", "Steers"],
+  ["breeding_bull", "Breeding bulls"],
 ];
 /** Where the herd table counts the males: they are not kept in a dairy. */
 const NO_DAIRY = "Not in a dairy";
-const CLASS_NAME = Object.fromEntries(HERD_CLASSES.map(([key, , one]) => [key, one]));
 
 const tagOf = (animal) => (animal ? `${animal.tagNumber}${animal.name ? ` ${animal.name}` : ""}` : "");
+const byTagNumber = (a, b) => a.tagNumber.localeCompare(b.tagNumber, undefined, { numeric: true });
+
+/** Who a vaccination or health record was for: its group, one animal, or the tag numbers. */
+const herdText = (record) => {
+  const animals = record.animals.map((link) => link.animal).sort(byTagNumber);
+  if (record.herdGroup) return `${optionLabel("herdGroups", record.herdGroup)} (${animals.length} ${animals.length === 1 ? "animal" : "animals"})`;
+  return animals.length === 1 ? tagOf(animals[0]) : animals.map((a) => a.tagNumber).join(", ");
+};
+
+/** The vaccination type, an "Other" by its name. */
+const vaccineText = (vaccination) => (vaccination.vaccine === "other" ? vaccination.vaccineName || "Other" : optionLabel("vaccines", vaccination.vaccine));
+
+/** The DX column of the health book: the disease, its details; for a check, deworming or dipping, what it was. */
+const dxText = (record) => {
+  const named = record.disease && record.disease !== "other" ? optionLabel("diseases", record.disease) : "";
+  const dx = [named, record.condition].filter(Boolean).join(" - ");
+  if (DISEASE_RECORD_TYPES.includes(record.recordType)) return dx;
+  const type = optionLabel("healthRecordTypes", record.recordType);
+  return dx ? `${type}: ${dx}` : type;
+};
 
 /** When an animal joined the herd: born on the farm, or bought / received. Not known: it has always been there. */
 const joinedOn = (animal) => (animal.source === "born_on_farm" ? animal.dateOfBirth : animal.acquiredDate) || null;
@@ -129,18 +148,21 @@ const inHerdAt = (animal, end) => {
   return animal.status === "active";
 };
 
-/** Milking cow, dry cow, heifer, bull or calf, at the end of the day before `end`. */
-const herdClass = (animal, end, calvings, lastMilked) => {
-  const calf = animal.dateOfBirth && (end - animal.dateOfBirth) / DAY_MS <= CALF_DAYS;
-  if (animal.sex === "male") return calf ? "maleCalf" : "bull";
-  if (calf) return "femaleCalf";
+/**
+ * An animal's type at the end of the day before `end`. The herd as it stands
+ * today is the herd register; for an earlier day the type is worked back from
+ * the records: under a year old then, a calf; a cow by her calvings and
+ * dry-offs up to that day, and a heifer before her first calving. Otherwise
+ * (a steer, a breeding bull, a cow with no calving recorded) as registered.
+ */
+const typeAt = (animal, end, calvings, current) => {
+  if (current) return animal.animalType;
+  if (animal.dateOfBirth && (end - animal.dateOfBirth) / DAY_MS <= CALF_DAYS) return "calf";
+  if (animal.sex !== "female" || !calvings.length) return animal.animalType;
   const calved = calvings.filter((c) => c.calvingDate < end);
-  if (calved.length) {
-    const latest = calved[calved.length - 1];
-    return !latest.dryOffDate || latest.dryOffDate >= end ? "milking" : "dry";
-  }
-  if (lastMilked) return (end - lastMilked) / DAY_MS <= RECENTLY_MILKED_DAYS ? "milking" : "dry";
-  return "heifer";
+  if (!calved.length) return "heifer";
+  const latest = calved[calved.length - 1];
+  return !latest.dryOffDate || latest.dryOffDate >= end ? "lactating" : "dry";
 };
 
 /** "3 yr 2 mo", "5 mo", "12 days" */
@@ -163,32 +185,33 @@ const livestock = async (db, range) => {
   const span = within(range);
   const end = addDays(range.asAt, 1);
   const inPeriod = (date) => Boolean(date) && date >= range.from && date < end;
-  const [milk, transfers, lactations, vaccinations, health, animals, calvingHistory, lastMilk] = await Promise.all([
+  const linkedAnimals = { animals: { select: { animalId: true, animal: { select: { tagNumber: true, name: true } } } } };
+  const [milk, transfers, lactations, vaccinations, health, animals, calvingHistory, feedings] = await Promise.all([
     db.milkRecord.findMany({ where: { date: span }, include: { animal: true }, orderBy: [{ date: "asc" }, { animal: { tagNumber: "asc" } }] }),
     db.milkTransfer.findMany({ where: { date: span }, orderBy: [{ date: "asc" }, { createdAt: "asc" }] }),
     db.lactation.findMany({ where: { calvingDate: span }, include: { animal: true, calf: { include: { sire: true } }, twinCalf: true }, orderBy: { calvingDate: "asc" } }),
-    db.vaccination.findMany({ where: { date: span }, include: { animal: true }, orderBy: { date: "asc" } }),
-    db.healthRecord.findMany({ where: { date: span }, include: { animal: true }, orderBy: { date: "asc" } }),
+    db.vaccination.findMany({ where: { date: span }, include: linkedAnimals, orderBy: [{ date: "asc" }, { createdAt: "asc" }] }),
+    db.healthRecord.findMany({ where: { date: span }, include: linkedAnimals, orderBy: [{ date: "asc" }, { createdAt: "asc" }] }),
     db.animal.findMany({ include: { dam: true, sire: true }, orderBy: { tagNumber: "asc" } }),
-    db.lactation.findMany({ where: { calvingDate: { lt: end } }, select: { animalId: true, calvingDate: true, dryOffDate: true }, orderBy: { calvingDate: "asc" } }),
-    db.milkRecord.groupBy({ by: ["animalId"], where: { date: { lt: end } }, _max: { date: true } }),
+    db.lactation.findMany({ select: { animalId: true, calvingDate: true, dryOffDate: true }, orderBy: { calvingDate: "asc" } }),
+    db.feeding.findMany({ where: { date: span }, include: { formulation: { include: { ingredients: { orderBy: { position: "asc" } } } } }, orderBy: [{ date: "asc" }, { createdAt: "asc" }] }),
   ]);
   const dairies = optionValues("dairies");
   const dairyName = (dairy) => (dairy ? optionLabel("dairies", dairy) : "");
 
-  // ---- Herd: as it stood at the end of the period, and what changed in it.
+  // ---- Herd: as it stood at the end of the period, by type, and what changed in it.
+  const current = range.asAt >= nairobiToday();
   const calvingsOf = new Map();
   for (const calving of calvingHistory) calvingsOf.set(calving.animalId, [...(calvingsOf.get(calving.animalId) || []), calving]);
-  const lastMilkedOn = new Map(lastMilk.map((row) => [row.animalId, row._max.date]));
   const herd = animals.filter((a) => inHerdAt(a, end))
-    .map((animal) => ({ animal, cls: herdClass(animal, end, calvingsOf.get(animal.id) || [], lastMilkedOn.get(animal.id)) }))
+    .map((animal) => ({ animal, type: typeAt(animal, end, calvingsOf.get(animal.id) || [], current) }))
     // By dairy, then the males (in no dairy), each by tag.
     .sort((a, b) => Number(!a.animal.dairy) - Number(!b.animal.dairy) || (a.animal.dairy || "").localeCompare(b.animal.dairy || "") || a.animal.tagNumber.localeCompare(b.animal.tagNumber));
-  const count = (rows, cls) => rows.filter((row) => row.cls === cls).length;
-  // Each dairy, then the bulls and bull calves, which are not kept in a dairy.
+  const count = (rows, type) => rows.filter((row) => row.type === type).length;
+  // Each dairy, then the bulls, steers and bull calves, which are not kept in a dairy.
   const byDairy = [...dairies, null].map((dairy) => {
     const rows = herd.filter((row) => (row.animal.dairy || null) === dairy);
-    return { dairy: dairy ? dairyName(dairy) : NO_DAIRY, ...Object.fromEntries(HERD_CLASSES.map(([key]) => [key, count(rows, key)])), total: rows.length };
+    return { dairy: dairy ? dairyName(dairy) : NO_DAIRY, ...Object.fromEntries(HERD_TYPES.map(([key]) => [key, count(rows, key)])), total: rows.length };
   });
   const joined = animals.filter((a) => inPeriod(joinedOn(a))).map((a) => ({ date: joinedOn(a), change: JOINED[a.source] || "Joined", animal: a }));
   const left = animals.filter((a) => inPeriod(a.exitDate)).map((a) => ({ date: a.exitDate, change: LEFT[a.status] || "Left", animal: a }));
@@ -224,30 +247,77 @@ const livestock = async (db, range) => {
   const totalSent = sum(transfers, "litres");
   const milkAt = (dairy) => sum(milk.filter((m) => m.dairy === dairy), "litres");
 
-  // ---- Calvings, vaccinations, health.
+  // ---- Calvings, vaccinations, health. A vaccination or health record counts each animal it was for.
   const calfText = (calf) => (calf ? `${calf.tagNumber} (${optionLabel("animalSex", calf.sex)})` : "");
   const twins = lactations.filter((l) => l.twinCalfId).length;
-  const vaccineName = (vaccine) => optionLabel("vaccines", vaccine);
-  // Every vaccine on the list, then any other name typed before the list existed.
-  const vaccineRows = [...new Set([...optionValues("vaccines"), ...vaccinations.map((v) => v.vaccine)])].map((vaccine) => {
-    const given = vaccinations.filter((v) => v.vaccine === vaccine);
-    return { vaccine: vaccineName(vaccine), given: given.length, animals: new Set(given.map((v) => v.animalId)).size };
+  const breedingText = (animal) => (animal?.breedingMethod ? optionLabel("breedingMethods", animal.breedingMethod) : "");
+  const sireText = (animal) => tagOf(animal?.sire) || animal?.sireDetails || "";
+  const animalsIn = (records) => records.reduce((total, record) => total + record.animals.length, 0);
+  const distinctAnimals = (records) => new Set(records.flatMap((record) => record.animals.map((link) => link.animalId))).size;
+  // The types on the list, then each "Other" by its name.
+  const vaccineKinds = [
+    ...optionValues("vaccines").filter((vaccine) => vaccine !== "other")
+      .map((vaccine) => ({ name: optionLabel("vaccines", vaccine), is: (v) => v.vaccine === vaccine })),
+    ...[...new Set(vaccinations.filter((v) => v.vaccine === "other").map(vaccineText))].sort()
+      .map((name) => ({ name, is: (v) => v.vaccine === "other" && vaccineText(v) === name })),
+  ];
+  const vaccineRows = vaccineKinds.map(({ name, is }) => {
+    const given = vaccinations.filter(is);
+    return { vaccine: name, given: animalsIn(given), animals: distinctAnimals(given) };
   });
   const diseaseRows = [...new Set(health.filter((h) => h.disease).map((h) => h.disease))]
     .sort((a, b) => optionValues("diseases").indexOf(a) - optionValues("diseases").indexOf(b))
     .map((disease) => {
       const cases = health.filter((h) => h.disease === disease);
-      const outcome = (value) => cases.filter((h) => h.outcome === value).length;
-      return { disease: optionLabel("diseases", disease), cases: cases.length, treating: outcome("under_treatment"), recovered: outcome("recovered"), died: outcome("died"), cost: sum(cases, "cost") };
+      const outcome = (value) => animalsIn(cases.filter((h) => h.outcome === value));
+      return { disease: optionLabel("diseases", disease), animals: animalsIn(cases), treating: outcome("under_treatment"), recovered: outcome("recovered"), died: outcome("died"), cost: sum(cases, "cost") };
     });
   const healthCases = health.filter((h) => h.recordType === "disease");
+
+  // ---- Feeds: what was given, by feed; each record; what the formulations given were made of.
+  const inKg = feedings.filter((f) => f.unit === "kg");
+  const feedKinds = new Map();
+  for (const f of feedings) {
+    const key = `${feedText(f)}|${f.unit}`;
+    const row = feedKinds.get(key) || { feed: feedText(f), quantity: 0, unit: optionLabel("feedUnits", f.unit), times: 0, animals: 0 };
+    row.quantity = round2(row.quantity + Number(f.quantity));
+    row.times += 1;
+    row.animals += f.animals;
+    feedKinds.set(key, row);
+  }
+  const feedRows = [...feedKinds.values()].sort((a, b) => a.feed.localeCompare(b.feed))
+    .map(({ animals: fed, ...row }) => ({ ...row, perAnimal: round2(row.quantity / fed) }));
+  const groupText = (f) => `${optionLabel("herdGroups", f.herdGroup)}${f.dairy ? `, ${dairyName(f.dairy)}` : ""}`;
+  const formulationsGiven = [...new Map(feedings.filter((f) => f.formulation).map((f) => [f.formulation.id, f.formulation])).values()]
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const batchKg = (formulation) => formulation.ingredients.reduce((total, line) => total + Number(line.quantity), 0);
+  // Each formulation given in kg, shared among its ingredients as in its batch.
+  const ingredientsUsed = new Map();
+  for (const f of feedings.filter((row) => row.formulation)) {
+    const batch = batchKg(f.formulation);
+    for (const line of f.formulation.ingredients) {
+      const key = line.ingredient.toLowerCase();
+      const row = ingredientsUsed.get(key) || { ingredient: line.ingredient, kg: 0 };
+      row.kg += (Number(f.quantity) * Number(line.quantity)) / batch;
+      ingredientsUsed.set(key, row);
+    }
+  }
+  const formulationSheet = (formulation) => {
+    const batch = batchKg(formulation);
+    const extra = [optionLabel("herdGroups", formulation.herdGroup).toLowerCase(), formulation.feedingRate].filter(Boolean).join("; ");
+    return {
+      ...section(`Feed formulation: ${formulation.name} (for ${extra})`, [col("ingredient", "Ingredient"), col("kg", "Kg in a batch", "number"), col("share", "Of the mix", "percent")],
+        formulation.ingredients.map((line) => ({ ingredient: line.ingredient, kg: Number(line.quantity), share: Math.round((Number(line.quantity) / batch) * 1000) / 10 }))),
+      totals: { kg: round2(batch), share: 100 },
+    };
+  };
 
   return {
     title: "Livestock",
     parts: REPORT_PARTS.livestock,
     summary: [
       inPart("herd", { label: "Animals in the herd", value: herd.length }),
-      inPart("herd", { label: "Milking cows", value: count(herd, "milking") }),
+      inPart("herd", { label: "Lactating cows", value: count(herd, "lactating") }),
       inPart("herd", { label: "Dry cows", value: count(herd, "dry") }),
       inPart("herd", { label: "Joined the herd", value: joined.length }),
       inPart("herd", { label: "Left the herd", value: left.length }),
@@ -258,30 +328,32 @@ const livestock = async (db, range) => {
       inPart("calvings", { label: "Calvings", value: lactations.length }),
       inPart("calvings", { label: "Calves born", value: lactations.filter((l) => l.calfId).length + twins }),
       inPart("calvings", { label: "Twin births", value: twins }),
-      inPart("vaccinations", { label: "Vaccinations given", value: vaccinations.length }),
-      inPart("vaccinations", { label: "Animals vaccinated", value: new Set(vaccinations.map((v) => v.animalId)).size }),
+      inPart("vaccinations", { label: "Vaccinations given", value: animalsIn(vaccinations) }),
+      inPart("vaccinations", { label: "Animals vaccinated", value: distinctAnimals(vaccinations) }),
       inPart("health", { label: "Health records", value: health.length }),
-      inPart("health", { label: "Disease cases", value: healthCases.length }),
+      inPart("health", { label: "Disease cases", value: animalsIn(healthCases) }),
       inPart("health", { label: "Treatment cost", value: sum(health, "cost"), type: "money" }),
+      inPart("feeds", { label: "Feed given (kg)", value: sum(inKg, "quantity") }),
     ],
     sections: [
-      inPart("herd", section(`Herd at ${dayText(range.asAt)}`, [col("dairy", "Dairy"), ...HERD_CLASSES.map(([key, label]) => col(key, label, "number")), col("total", "Total", "number")],
-        byDairy, [...HERD_CLASSES.map(([key]) => key), "total"])),
-      inPart("herd", section("Herd register", [col("tag", "Tag"), col("name", "Name"), col("dairy", "Dairy"), col("cls", "Class"), col("breed", "Breed"), col("born", "Born", "date"), col("age", "Age"), col("mother", "Mother"), col("father", "Father"), { ...col("calvings", "Calvings", "number"), weight: 1.5 }],
-        herd.map(({ animal: a, cls }) => ({
+      inPart("herd", section(`Herd at ${dayText(range.asAt)}`, [col("dairy", "Dairy"), ...HERD_TYPES.map(([key, label]) => col(key, label, "number")), col("total", "Total", "number")],
+        byDairy, [...HERD_TYPES.map(([key]) => key), "total"])),
+      inPart("herd", section("Herd register", [col("tag", "Tag"), col("name", "Name"), col("dairy", "Dairy"), col("type", "Type"), col("breed", "Breed"), col("dob", "DOB", "date"), col("age", "Age"), col("dam", "Dam"), col("sire", "Sire"), col("breeding", "Breeding"), { ...col("calvings", "Calvings", "number"), weight: 1.5 }],
+        herd.map(({ animal: a, type }) => ({
           tag: a.tagNumber,
           name: a.name || "",
           dairy: dairyName(a.dairy),
-          cls: CLASS_NAME[cls],
+          type: optionLabel("animalTypes", type),
           breed: a.breed || "",
-          born: a.dateOfBirth,
+          dob: a.dateOfBirth,
           age: ageText(a.dateOfBirth, range.asAt),
-          mother: tagOf(a.dam),
-          father: tagOf(a.sire) || a.sireDetails || "",
-          calvings: (calvingsOf.get(a.id) || []).length,
+          dam: tagOf(a.dam),
+          sire: sireText(a),
+          breeding: breedingText(a),
+          calvings: (calvingsOf.get(a.id) || []).filter((c) => c.calvingDate < end).length,
         })))),
-      inPart("herd", section("Joined and left the herd", [col("date", "Date", "date"), col("change", "Change"), col("tag", "Tag"), col("name", "Name"), col("dairy", "Dairy"), col("sex", "Sex"), col("mother", "Mother")],
-        changes.map(({ date, change, animal: a }) => ({ date, change, tag: a.tagNumber, name: a.name || "", dairy: dairyName(a.dairy), sex: optionLabel("animalSex", a.sex), mother: change === "Born" ? tagOf(a.dam) : "" })))),
+      inPart("herd", section("Joined and left the herd", [col("date", "Date", "date"), col("change", "Change"), col("tag", "Tag"), col("name", "Name"), col("dairy", "Dairy"), col("sex", "Sex"), col("dam", "Dam")],
+        changes.map(({ date, change, animal: a }) => ({ date, change, tag: a.tagNumber, name: a.name || "", dairy: dairyName(a.dairy), sex: optionLabel("animalSex", a.sex), dam: change === "Born" ? tagOf(a.dam) : "" })))),
 
       inPart("milk", section("Milk by dairy and session (litres)", [col("dairy", "Dairy"), col("session", "Session"), col("cows", "Cows milked", "number"), col("litres", "Litres", "number"), col("sent", "Sent to MVA (litres)", "number")], sessionRows, ["litres", "sent"])),
       inPart("milk", breakdown(range, "Milk (litres)", [...dairies.map((dairy) => col(dairy, dairyName(dairy), "number")), col("total", "Total", "number"), col("sent", "Sent to MVA", "number")],
@@ -296,7 +368,7 @@ const livestock = async (db, range) => {
       inPart("milk", listsEachRecord(range) && section("Milk sent to MVA", [col("date", "Date", "date"), col("transferNumber", "Transfer"), col("dairy", "Dairy"), col("session", "Session"), col("litres", "Litres sent", "number"), col("received", "Received by MVA", "number"), col("status", "Status")],
         transfers.map((t) => ({ date: t.date, transferNumber: t.transferNumber, dairy: dairyName(t.dairy), session: optionLabel("milkSessions", t.session), litres: Number(t.litres), received: t.receivedLitres == null ? "" : Number(t.receivedLitres), status: optionLabel("transferStatus", t.status) })), ["litres"])),
 
-      inPart("calvings", section("Calvings", [col("date", "Date", "date"), col("dam", "Mother"), col("dairy", "Dairy"), col("lactation", "Lactation no.", "number"), col("calf", "Calf"), col("twin", "Twin"), col("sire", "Father")],
+      inPart("calvings", section("Calvings", [col("date", "Date", "date"), col("dam", "Dam"), col("dairy", "Dairy"), col("lactation", "Lactation no.", "number"), col("calf", "Calf"), col("twin", "Twin"), col("breeding", "Breeding"), col("sire", "Sire")],
         lactations.map((l) => ({
           date: l.calvingDate,
           dam: tagOf(l.animal),
@@ -304,17 +376,27 @@ const livestock = async (db, range) => {
           lactation: l.lactationNumber,
           calf: calfText(l.calf),
           twin: calfText(l.twinCalf),
-          sire: tagOf(l.calf?.sire) || l.calf?.sireDetails || "",
+          breeding: breedingText(l.calf),
+          sire: sireText(l.calf),
         })))),
 
-      inPart("vaccinations", section("Vaccinations by vaccine", [col("vaccine", "Vaccine"), col("given", "Doses given", "number"), col("animals", "Animals", "number")], vaccineRows, ["given"])),
-      inPart("vaccinations", listsEachRecord(range) && section("Vaccinations", [col("date", "Date", "date"), col("animal", "Animal"), col("vaccine", "Vaccine"), col("dose", "Dose"), col("by", "Given by"), col("nextDue", "Next due", "date")],
-        vaccinations.map((v) => ({ date: v.date, animal: tagOf(v.animal), vaccine: vaccineName(v.vaccine), dose: v.dose || "", by: v.administeredBy || "", nextDue: v.nextDueDate })))),
+      inPart("vaccinations", section("Vaccinations by type", [col("vaccine", "Vaccination type"), col("given", "Doses given", "number"), col("animals", "Animals", "number")], vaccineRows, ["given"])),
+      inPart("vaccinations", listsEachRecord(range) && section("Vaccinations", [col("date", "Date", "date"), col("animals", "Cow name / tag"), col("vaccine", "Vaccination type"), col("dose", "Dosage rate"), col("by", "Given by"), col("nextDue", "Next vaccination date", "date")],
+        vaccinations.map((v) => ({ date: v.date, animals: herdText(v), vaccine: vaccineText(v), dose: v.dose || "", by: v.administeredBy || "", nextDue: v.nextDueDate })))),
 
-      inPart("health", section("Cases by disease", [col("disease", "Disease"), col("cases", "Records", "number"), col("treating", "Under treatment", "number"), col("recovered", "Recovered", "number"), col("died", "Died", "number"), col("cost", "Cost", "money")],
-        diseaseRows, ["cases", "treating", "recovered", "died", "cost"])),
-      inPart("health", section("Disease and herd health", [col("date", "Date", "date"), col("animal", "Animal"), col("type", "Type"), col("disease", "Disease"), col("details", "Details"), col("treatment", "Treatment"), col("outcome", "Outcome"), col("cost", "Cost", "money")],
-        health.map((h) => ({ date: h.date, animal: h.animal ? tagOf(h.animal) : "Whole herd", type: optionLabel("healthRecordTypes", h.recordType), disease: h.disease ? optionLabel("diseases", h.disease) : "", details: h.condition || "", treatment: h.treatment || "", outcome: optionLabel("healthOutcomes", h.outcome), cost: Number(h.cost) })), ["cost"])),
+      // Every record, as in the health book; and the animals treated for each DX.
+      inPart("health", section("Animals by DX", [col("disease", "DX"), col("animals", "Animals", "number"), col("treating", "Under treatment", "number"), col("recovered", "Recovered", "number"), col("died", "Died", "number"), col("cost", "Cost", "money")],
+        diseaseRows, ["animals", "treating", "recovered", "died", "cost"])),
+      inPart("health", section("Health records", [col("date", "Date", "date"), col("animals", "Cow name / tag"), col("dx", "DX"), col("treatment", "Treatment"), col("remarks", "Remarks"), col("outcome", "Outcome"), col("cost", "Cost", "money")],
+        health.map((h) => ({ date: h.date, animals: herdText(h), dx: dxText(h), treatment: h.treatment || "", remarks: h.notes || "", outcome: optionLabel("healthOutcomes", h.outcome), cost: Number(h.cost) })), ["cost"])),
+
+      inPart("feeds", section("Feed given", [col("feed", "Feed"), col("quantity", "Quantity", "number"), col("unit", "Unit"), col("times", "Times given", "number"), col("perAnimal", "Per animal fed", "number")], feedRows)),
+      inPart("feeds", breakdown(range, "Feed given (kg)", [col("kg", "Kg", "number")], { feedings: { rows: inKg, date: "date" } }, ({ feedings: list }) => ({ kg: sum(list, "quantity") }), ["kg"])),
+      inPart("feeds", listsEachRecord(range) && section("Feeding", [col("date", "Date", "date"), col("group", "Fed to"), col("feed", "Feed"), col("quantity", "Quantity", "number"), col("unit", "Unit"), col("animals", "Animals", "number"), col("perAnimal", "Per animal", "number"), col("notes", "Remarks")],
+        feedings.map((f) => ({ date: f.date, group: groupText(f), feed: feedText(f), quantity: Number(f.quantity), unit: optionLabel("feedUnits", f.unit), animals: f.animals, perAnimal: round2(Number(f.quantity) / f.animals), notes: f.notes || "" })))),
+      inPart("feeds", ingredientsUsed.size > 0 && section("Ingredients used in the formulations given", [col("ingredient", "Ingredient"), col("kg", "Kg", "number")],
+        [...ingredientsUsed.values()].sort((a, b) => b.kg - a.kg).map((row) => ({ ingredient: row.ingredient, kg: round2(row.kg) })), ["kg"])),
+      ...formulationsGiven.map((formulation) => inPart("feeds", formulationSheet(formulation))),
     ].filter((s) => s && s.title),
   };
 };

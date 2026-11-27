@@ -136,9 +136,31 @@ export const OPTIONS = {
   memberPaymentTypes: list([["dividend", "Dividend"], ["bonus", "Bonus"], ["other", "Other"]]),
 
   animalSex: list([["female", "Female"], ["male", "Male"]]),
+  // An animal's type. Which a female or a male can be is in ANIMAL_TYPES_BY_SEX below.
+  animalTypes: list([
+    ["calf", "Calf"],
+    ["heifer", "Heifer"],
+    ["lactating", "Lactating cow"],
+    ["dry", "Dry cow"],
+    ["steer", "Steer"],
+    ["breeding_bull", "Breeding bull"],
+  ]),
+  // How an animal was bred.
+  breedingMethods: list([["natural", "Natural mating"], ["ai", "AI"]]),
   animalSource: list([["born_on_farm", "Born on farm"], ["purchased", "Purchased"], ["donated", "Donated"]]),
   animalStatus: list([["active", "Active"], ["sold", "Sold"], ["dead", "Dead"], ["culled", "Culled"]]),
   lactationStatus: list([["milking", "Milking"], ["dry", "Dry"]]),
+  // Who a vaccination or health record is for, when it is not animals chosen by tag (HERD_GROUP_TYPES below).
+  herdGroups: list([
+    ["whole_herd", "Whole herd"],
+    ["in_milk", "Cows in milk"],
+    ["not_in_milk", "All herd except cows in milk"],
+    ["calves", "Calves"],
+    ["heifers", "Heifers"],
+    ["dry_cows", "Dry cows"],
+    ["steers", "Steers"],
+    ["breeding_bulls", "Breeding bulls"],
+  ]),
   healthRecordTypes: list([
     ["disease", "Disease case"],
     ["treatment", "Treatment"],
@@ -146,25 +168,41 @@ export const OPTIONS = {
     ["deworming", "Deworming"],
     ["dipping", "Dipping / spraying"],
   ]),
-  // Disease cases and treatments name the disease; "Other" is written in the details.
+  // The DX (diagnosis) on a health record; "Other" is written in the details.
   diseases: list([
     ["ecf", "ECF"],
     ["trypanosomiasis", "Trypanosomiasis"],
     ["mastitis", "Mastitis"],
     ["anaplasmosis", "Anaplasmosis"],
+    ["heartwater", "Heartwater"],
     ["pneumonia", "Pneumonia"],
-    ["ephemeral_fever", "Ephemeral fever"],
+    ["ephemeral_fever", "BEF (ephemeral fever)"],
     ["foot_rot", "Foot rot"],
-    ["injuries", "Injuries"],
+    ["injuries", "Injury"],
     ["retained_afterbirth", "Retained afterbirth"],
-    ["abortions", "Abortions"],
+    ["abortions", "Abortion"],
     ["pink_eye", "Pink eye"],
     ["abscess", "Abscess"],
     ["prolapse", "Prolapse"],
+    ["worm_infestation", "Worm infestation"],
     ["other", "Other"],
   ]),
-  vaccines: list([["fmd", "FMD"], ["lsd", "LSD"], ["blanthax", "Blanthax"]]),
+  // Vaccination types; "Other" is named on the record. How often each is repeated is in VACCINE_INTERVAL_MONTHS.
+  vaccines: list([["fmd", "FMD"], ["lsd", "LSD"], ["blanthax", "Blanthax"], ["other", "Other"]]),
   healthOutcomes: list([["under_treatment", "Under treatment"], ["recovered", "Recovered"], ["died", "Died"], ["not_applicable", "N/A"]]),
+  // Feed given: one of the farm's formulations, a feed on this list, or "Other" by name.
+  feeds: list([
+    ["formulation", "Own formulation"],
+    ["napier", "Napier grass"],
+    ["hay", "Hay"],
+    ["silage", "Silage"],
+    ["maize_stover", "Maize stover"],
+    ["dairy_meal", "Dairy meal"],
+    ["calf_pellets", "Calf pellets"],
+    ["mineral", "Mineral salt / premix"],
+    ["other", "Other"],
+  ]),
+  feedUnits: list([["kg", "Kg"], ["bales", "Bales"], ["litres", "Litres"]]),
   // Each dairy's milking times are in DAIRY_SESSIONS below.
   milkSessions: list([["morning", "Morning"], ["midday", "Midday"], ["evening", "Evening"]]),
   transferStatus: list([["sent", "Sent"], ["received", "Received"]]),
@@ -241,6 +279,7 @@ export const REPORT_PARTS = {
     { key: "calvings", title: "Calvings report" },
     { key: "vaccinations", title: "Vaccination report" },
     { key: "health", title: "Health report" },
+    { key: "feeds", title: "Feeds report" },
   ],
   // Requisitions raised, approved and declined; then income and expenses, for all departments and for each.
   // `group` gathers parts in the sidebar; `short` is their name there.
@@ -261,8 +300,30 @@ export const DAIRY_SESSIONS = {
   dairy_c: ["morning", "midday", "evening"],
 };
 
-/** Health record types that name a disease (required for a disease case). */
+/** Health record types that are about a DX (required for a disease case). */
 export const DISEASE_RECORD_TYPES = ["disease", "treatment"];
+
+/** The types a female or a male can be: either can be a calf. */
+export const ANIMAL_TYPES_BY_SEX = {
+  female: ["calf", "heifer", "lactating", "dry"],
+  male: ["calf", "steer", "breeding_bull"],
+};
+
+/**
+ * The animal type each herd group is made of; whole_herd is every animal and
+ * not_in_milk every animal except the lactating cows.
+ */
+export const HERD_GROUP_TYPES = {
+  in_milk: "lactating",
+  calves: "calf",
+  heifers: "heifer",
+  dry_cows: "dry",
+  steers: "steer",
+  breeding_bulls: "breeding_bull",
+};
+
+/** How many months until each vaccination is due again, used to fill in the next vaccination date. */
+export const VACCINE_INTERVAL_MONTHS = { fmd: 6, lsd: 12, blanthax: 12 };
 
 export const optionValues = (name) => {
   const options = OPTIONS[name];
